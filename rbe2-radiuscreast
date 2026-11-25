@@ -1,0 +1,229 @@
+'rbe2의 중심노드를 선택. 종속면 선택. 반경선택(5mm를 선택하면 중심기준 5mm탐색) rbe2생성
+
+Option Explicit
+
+Sub Main()
+    Dim App As femap.model
+    Dim centerSet As femap.Set, surfSet As femap.Set
+    Dim candSet As femap.Set, nd As femap.Node
+    Dim el As femap.Elem
+    Dim su As femap.Surface
+    Dim surfID As Long
+    Dim stage As String
+    Dim radiusMM As Double
+    Dim rc As Long, centerID As Long, nodeID As Long
+    Dim elemID As Long, n As Long, i As Long
+    Dim cx As Double, cy As Double, cz As Double
+    Dim dx As Double, dy As Double, dz As Double
+    Dim radius As Double, r2 As Double
+    Dim txt As String
+    Dim ids() As Long, faces() As Long
+    Dim weights() As Double, dofs() As Long
+    Dim putRC As Long, listRC As Long, readN As Long
+    Dim readIDs As Variant, readFaces As Variant
+    Dim readWeights As Variant, readDOFs As Variant
+    Dim j As Long, found As Boolean
+    Dim vIDs As Variant, vFaces As Variant
+    Dim vWeights As Variant, vDOFs As Variant
+    Const CONNECT_ROTATIONS As Boolean = False
+
+    On Error GoTo Failed
+    stage = "Connect to Femap"
+    Set App = feFemap()
+    Set centerSet = App.feSet
+    Set surfSet = App.feSet
+    Set candSet = App.feSet
+    Set nd = App.feNode
+    Set el = App.feElem
+    Set su = App.feSurface
+
+    ' 1. Select one existing independent node.
+    rc = centerSet.Select(FT_NODE, True, "Select ONE center node")
+    If rc <> FE_OK Then Exit Sub
+    If centerSet.Count() <> 1 Then
+        MsgBox "Select exactly one center node."
+        Exit Sub
+    End If
+    rc = centerSet.Reset()
+    centerID = centerSet.Next()
+    stage = "Node.Get (center " & CStr(centerID) & ")"
+    rc = nd.Get(centerID)
+    If rc <> FE_OK Then GoTo ApiFailed
+    cx = nd.x
+    cy = nd.y
+    cz = nd.z
+
+    ' 2. Select geometry surfaces and collect associated nodes.
+    rc = surfSet.Select(FT_SURFACE, True, "Select target surface(s)")
+    If rc <> FE_OK Then Exit Sub
+    If surfSet.Count() = 0 Then Exit Sub
+    rc = surfSet.Reset()
+    surfID = surfSet.Next()
+    Do While surfID > 0
+        stage = "Surface.Get (ID " & CStr(surfID) & ")"
+        rc = su.Get(surfID)
+        If rc <> FE_OK Then GoTo ApiFailed
+        stage = "Surface.NodesAsSet (ID " & CStr(surfID) & ")"
+        ' Include both boundary (curves/points) and interior nodes.
+        rc = su.NodesAsSet(True, True, candSet.ID, False)
+        If rc <> FE_OK Then GoTo ApiFailed
+        surfID = surfSet.Next()
+    Loop
+    If candSet.Count() = 0 Then
+        MsgBox "No associated nodes. Check surface/mesh associativity."
+        Exit Sub
+    End If
+
+    ' 3. Input in mm; convert to meters for MKS model.
+    stage = "Radius input"
+    txt = InputBox("Enter radius [mm]. Model units: meters." & vbCrLf & _
+                   "Surface nodes: " & CStr(candSet.Count()), _
+                   "RBE2 - MKS", "5")
+    If Len(Trim$(txt)) = 0 Then Exit Sub
+    If Not IsNumeric(txt) Then
+        MsgBox "Enter a valid numeric radius."
+        Exit Sub
+    End If
+    radiusMM = CDbl(txt)
+    radius = radiusMM / 1000#
+    If radius <= 0# Then
+        MsgBox "Radius must be greater than zero."
+        Exit Sub
+    End If
+    r2 = radius * radius
+
+    ' 4. Filter by 3D distance, excluding the center node.
+    ReDim ids(0 To candSet.Count() - 1)
+    n = 0
+    rc = candSet.Reset()
+    nodeID = candSet.Next()
+    Do While nodeID > 0
+        If nodeID <> centerID Then
+            stage = "Node.Get (candidate " & CStr(nodeID) & ")"
+            rc = nd.Get(nodeID)
+            If rc <> FE_OK Then GoTo ApiFailed
+            dx = nd.x - cx
+            dy = nd.y - cy
+            dz = nd.z - cz
+            If dx * dx + dy * dy + dz * dz <= r2 Then
+                ids(n) = nodeID
+                n = n + 1
+            End If
+        End If
+        nodeID = candSet.Next()
+    Loop
+    If n = 0 Then
+        MsgBox "No dependent nodes within " & CStr(radiusMM) & " mm." & vbCrLf & _
+               "Check radius and center-to-surface offset."
+        Exit Sub
+    End If
+
+    ' 5. Prepare and create one rigid spider.
+    If MsgBox("Center node: " & CStr(centerID) & vbCrLf & _
+              "Dependent nodes: " & CStr(n) & vbCrLf & _
+              "Radius [mm]: " & CStr(radiusMM) & vbCrLf & _
+              "Create RBE2?", vbYesNo + vbQuestion, "Confirm RBE2") <> vbYes Then Exit Sub
+    stage = "Prepare rigid element"
+    ' Allocate one spare entry, consistent with the rigid spider example.
+    ReDim Preserve ids(0 To n)
+    ReDim faces(0 To n)
+    ReDim weights(0 To n)
+    ReDim dofs(0 To 6 * n)
+    ' Weight is a floating-point value; RBE2 does not use interpolation.
+    For i = 0 To n - 1
+        weights(i) = 0#
+    Next i
+    vIDs = ids
+    vFaces = faces
+    vWeights = weights
+    vDOFs = dofs
+
+    elemID = el.NextEmptyID
+    el.Type = FET_L_RIGID
+    el.Topology = FTO_RIGIDLIST
+    el.Node(0) = centerID
+    For i = 0 To 5
+        el.Release(0, i) = 0
+        If i < 3 Or CONNECT_ROTATIONS Then el.Release(0, i) = 1
+    Next i
+
+    stage = "Elem.PutNodeList (Double weights)"
+    putRC = el.PutNodeList(0, n, vIDs, vFaces, vWeights, vDOFs)
+
+    ' Read the list back from the unsaved object. Do not save a partial list.
+    stage = "Elem.GetNodeList (before saving)"
+    listRC = el.GetNodeList(0, readN, readIDs, readFaces, readWeights, readDOFs)
+    If listRC <> FE_OK Or readN <> n Then
+        ' FEMAP supports scalar broadcast for input array arguments.
+        ' Retry on a new, unsaved object to avoid stale list contents.
+        Set el = App.feElem
+        el.Type = FET_L_RIGID
+        el.Topology = FTO_RIGIDLIST
+        el.Node(0) = centerID
+        For i = 0 To 5
+            el.Release(0, i) = 0
+            If i < 3 Or CONNECT_ROTATIONS Then el.Release(0, i) = 1
+        Next i
+        stage = "Elem.PutNodeList (scalar arguments)"
+        putRC = el.PutNodeList(0, n, vIDs, 0&, 0#, 0&)
+        readN = 0
+        stage = "Elem.GetNodeList (scalar retry)"
+        listRC = el.GetNodeList(0, readN, readIDs, readFaces, readWeights, readDOFs)
+    End If
+    If listRC <> FE_OK Or readN <> n Then
+        MsgBox "RBE2 not saved. Node list validation failed." & vbCrLf & _
+               "PutNodeList rc: " & CStr(putRC) & vbCrLf & _
+               "GetNodeList rc: " & CStr(listRC) & vbCrLf & _
+               "Expected / read: " & CStr(n) & " / " & CStr(readN)
+        Exit Sub
+    End If
+    stage = "Verify dependent node IDs"
+    If Not IsArray(readIDs) Then
+        MsgBox "RBE2 not saved. Node list is not an array."
+        Exit Sub
+    End If
+    If UBound(readIDs) - LBound(readIDs) + 1 < n Then
+        MsgBox "RBE2 not saved. Returned node list is too short."
+        Exit Sub
+    End If
+    For i = 0 To n - 1
+        found = False
+        For j = LBound(readIDs) To LBound(readIDs) + n - 1
+            If CLng(readIDs(j)) = ids(i) Then
+                found = True
+                Exit For
+            End If
+        Next j
+        If Not found Then
+            MsgBox "RBE2 not saved. Missing dependent node " & CStr(ids(i))
+            Exit Sub
+        End If
+    Next i
+    ' Reassert RBE2 DOFs, then commit only the verified node list.
+    el.Node(0) = centerID
+    For i = 0 To 5
+        el.Release(0, i) = 0
+        If i < 3 Or CONNECT_ROTATIONS Then el.Release(0, i) = 1
+    Next i
+    stage = "Elem.Put (ID " & CStr(elemID) & ")"
+    rc = el.Put(elemID)
+    If rc <> FE_OK Then GoTo ApiFailed
+
+    stage = "View regenerate (element already saved)"
+    App.feViewRegenerate(0)
+    MsgBox "RBE2 created: " & CStr(elemID) & vbCrLf & _
+           "Independent node: " & CStr(centerID) & vbCrLf & _
+           "Dependent nodes: " & CStr(n) & vbCrLf & _
+           "Radius [mm]: " & CStr(radiusMM) & vbCrLf & _
+           "Verified dependent node list: " & CStr(readN)
+    Exit Sub
+
+ApiFailed:
+    MsgBox "Failed at: " & stage & vbCrLf & _
+           "Femap API return code: " & CStr(rc) & vbCrLf & _
+           "Surface candidates: " & CStr(candSet.Count()) & vbCrLf & _
+           "Filtered nodes: " & CStr(n)
+    Exit Sub
+Failed:
+    MsgBox "Macro error at: " & stage & vbCrLf & Err.Description
+End Sub
