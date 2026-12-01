@@ -1,11 +1,13 @@
-' FEMAP 2501 - Budget Partition v4.0 (API Basic prototype)
+' FEMAP 2501 - Budget Partition v4.1 (API Basic prototype)
 ' Units are model length units; 0.001 = 1 mm in a metre model.
 ' No STEP file required. No deletion, healing, meshing, or automatic rollback.
-' Preview first. Apply only to a saved geometry-only copy, before loads/BCs.
+' Preview first. Use a saved copy. Other bodies may have mesh; selected bodies must not.
+' Association checks cannot detect detached/unassociated meshes or all shared geometry references.
+' Existing mesh ID sets are checked after each cut, not connectivity or loads.
 ' One cut per selected ORIGINAL body, all original bodies processed in one run.
 ' Geometry ranking is heuristic; actual mesh count and quality are not guaranteed.
 ' Closed curved edges and detected full-circle arc loops protected automatically.
-' Explicitly select any other critical curves; recognition is sampled and imperfect. 
+' Explicitly select any other critical curves; recognition is sampled and imperfect.
 Option Explicit
 Const NS As Long = 16
 Dim stage As String
@@ -17,7 +19,7 @@ Sub Main
     mode = InputBox("1 = Plan automatic partitions and sizes (read only)" & vbCrLf & _
         "2 = Apply automatic partitions and report child sizes" & vbCrLf & _
         "3 = Audit mesh of one ORIGINAL part (select all children)" & vbCrLf & _
-        "4 = Local curve sizing / clear selected sizing", "Budget Partition v4.0", "1")
+        "4 = Local curve sizing / clear selected sizing", "Budget Partition v4.1", "1")
     Select Case Trim(mode)
         Case "1": Call BatchPlan(App, False)
         Case "2": Call BatchPlan(App, True)
@@ -33,7 +35,7 @@ End Sub
 Function Positive(ByVal prompt As String, ByVal initial As String) As Double
     Dim s As String
     Do
-        s = InputBox(prompt, "Budget Partition v4.0", initial)
+        s = InputBox(prompt, "Budget Partition v4.1", initial)
         If Len(Trim(s)) = 0 Then Exit Function
         If IsNumeric(s) Then
             If CDbl(s) > 0 Then
@@ -61,6 +63,51 @@ Function Unmeshed(App As femap.model) As Boolean
     If Not Unmeshed Then MsgBox "Use an unmeshed model copy. No existing mesh will be deleted.", vbExclamation
 End Function
 
+
+' Check associations on the body and its boundary geometry. Fail closed on API errors.
+Function BodyUnmeshed(App As femap.model, ByVal sid As Long) As Boolean
+    Dim es As femap.Set, ns As femap.Set, fs As femap.Set, cs As femap.Set, ps As femap.Set
+    Dim id As Long
+    stage = "Check mesh association of solid " & CStr(sid)
+    Set es = App.feSet: Set ns = App.feSet: Set fs = App.feSet
+    Set cs = App.feSet: Set ps = App.feSet
+    Call RequireOK(es.AddRule(sid, FGD_ELEM_ATSOLID))
+    Call RequireOK(ns.AddRule(sid, FGD_NODE_ATSOLID))
+    Call RequireOK(fs.AddRule(sid, FGD_SURFACE_ONSOLID))
+    Call RequireOK(cs.AddRule(sid, FGD_CURVE_ONSOLID))
+    fs.Reset: id = fs.Next()
+    Do While id > 0
+        Call RequireOK(es.AddRule(id, FGD_ELEM_ATSURFACE))
+        Call RequireOK(ns.AddRule(id, FGD_NODE_ATSURFACE))
+        id = fs.Next()
+    Loop
+    cs.Reset: id = cs.Next()
+    Do While id > 0
+        Call RequireOK(es.AddRule(id, FGD_ELEM_ATCURVE))
+        Call RequireOK(ns.AddRule(id, FGD_NODE_ATCURVE))
+        Call RequireOK(ps.AddRule(id, FGD_POINT_ONCURVE))
+        id = cs.Next()
+    Loop
+    ps.Reset: id = ps.Next()
+    Do While id > 0
+        Call RequireOK(es.AddRule(id, FGD_ELEM_ATPOINT))
+        Call RequireOK(ns.AddRule(id, FGD_NODE_ATPOINT))
+        id = ps.Next()
+    Loop
+    Call LogLine(App, "MESH CHECK body=" & CStr(sid) & " associated elements=" & CStr(es.Count) & " nodes=" & CStr(ns.Count))
+    BodyUnmeshed = (es.Count = 0 And ns.Count = 0)
+End Function
+
+' Compare ID membership, not merely counts. Does not verify unchanged coordinates/connectivity.
+Sub VerifyMeshIDs(App As femap.model, oldSet As femap.Set, ByVal typ As Long)
+    Dim nowSet As femap.Set
+    Set nowSet = App.feSet
+    nowSet.AddAll(typ)
+    If nowSet.Count <> oldSet.Count Then Err.Raise 1020, "BudgetPartition", "Existing mesh count changed. Reload saved model."
+    nowSet.RemoveSet(oldSet.ID)
+    If nowSet.Count <> 0 Then Err.Raise 1021, "BudgetPartition", "Existing mesh IDs changed. Reload saved model."
+End Sub
+
 Function MinD(ByVal a As Double, ByVal b As Double) As Double
     MinD = a
     If b < a Then MinD = b
@@ -72,7 +119,7 @@ Function MaxD(ByVal a As Double, ByVal b As Double) As Double
 End Function
 
 Sub LogLine(App As femap.model, ByVal msg As String)
-    App.feAppMessage(0, "AP40: " & msg)
+    App.feAppMessage(0, "AP41: " & msg)
 End Sub
 
 Function PropsOf(App As femap.model, ByVal sid As Long, ByRef v As Double, ByRef a As Double) As Boolean
@@ -596,9 +643,9 @@ Sub BatchPlan(App As femap.model, ByVal doCut As Boolean)
     Dim point As Variant, normal As Variant, source As String, score As Double
     Dim c1 As Long, c2 As Long, nCuts As Long, nPlans As Long, choice As Long
     Dim foundManual As Long, nOnSelected As Long
+    Dim oldNodes As femap.Set, oldElems As femap.Set
     If doCut Then
-        If Not Unmeshed(App) Then Exit Sub
-        If MsgBox("Use a SAVED geometry-only copy, before loads/constraints. No undo or rollback. Continue?", _
+        If MsgBox("Use a SAVED model copy. Other solids may have mesh. No undo or rollback. Continue?", _
             vbYesNo Or vbExclamation Or vbDefaultButton2) <> vbYes Then Exit Sub
     End If
     budget = Positive("Target elements per ORIGINAL selected solid, including children", "10000")
@@ -621,6 +668,19 @@ Sub BatchPlan(App As femap.model, ByVal doCut As Boolean)
     For i = 1 To nSel
         ids(i) = selected.Next()
     Next i
+    If doCut Then
+        For i = 1 To nSel
+            If Not BodyUnmeshed(App, ids(i)) Then
+                MsgBox "Solid " & CStr(ids(i)) & " has associated mesh or boundary nodes. No cut attempted.", vbExclamation
+                Exit Sub
+            End If
+        Next i
+        If MsgBox("Selected bodies have no detected associated mesh." & vbCrLf & _
+            "Confirm they also have NO detached mesh, shared meshed interfaces, or geometry-based loads/constraints/contact references affected by slicing." & vbCrLf & _
+            "Other independent meshed bodies are allowed. Continue?", vbYesNo Or vbExclamation Or vbDefaultButton2) <> vbYes Then Exit Sub
+        Set oldNodes = App.feSet: Set oldElems = App.feSet
+        oldNodes.AddAll(FT_NODE): oldElems.AddAll(FT_ELEM)
+    End If
     ReDim pid(1 To 1)
     choice = MsgBox("Closed curves and detected full-circle arc loops are protected (not proven bolt holes)." & vbCrLf & _
         "Add explicit critical curves, including any unrecognized bolt rims?" & vbCrLf & _
@@ -673,15 +733,20 @@ Sub BatchPlan(App As femap.model, ByVal doCut As Boolean)
     Next i
     If Not doCut Or nPlans = 0 Then
         MsgBox "Scan complete. Candidate bodies: " & CStr(nPlans) & "/" & CStr(nSel) & vbCrLf & _
-            "See AP40 PLAN and SIZE in Messages. No geometry changed."
+            "See AP41 PLAN and SIZE in Messages. No geometry changed."
         Exit Sub
     End If
-    If MsgBox("Apply " & CStr(nPlans) & " planned cuts? One per original body. See AP40 PLAN in Messages." & vbCrLf & _
+    If MsgBox("Apply " & CStr(nPlans) & " planned cuts? One per original body. See AP41 PLAN in Messages." & vbCrLf & _
         "No rollback. Continue only on saved copy.",vbYesNo Or vbExclamation Or vbDefaultButton2) <> vbYes Then Exit Sub
     For i = 1 To nSel
         If planned(i) Then
             point = pp(i): normal = pn(i)
+            If Not BodyUnmeshed(App, ids(i)) Then Err.Raise 1022, "BudgetPartition", "Target has associated mesh now. Stop and inspect."
             Call CommitCut(App,ids(i),point,normal,vols(i),c1,c2)
+            stage = "Check existing mesh IDs after cut"
+            Call VerifyMeshIDs(App, oldNodes, FT_NODE)
+            Call VerifyMeshIDs(App, oldElems, FT_ELEM)
+            Call LogLine(App, "Existing mesh node/element IDs unchanged. Check geometry associativity and connectivity separately.")
             nCuts = nCuts+1
             Call ReportSizes(App,ids(i),c1,c2,budget)
         Else
@@ -689,7 +754,7 @@ Sub BatchPlan(App As femap.model, ByVal doCut As Boolean)
         End If
     Next i
     MsgBox "Cuts performed: " & CStr(nCuts) & vbCrLf & _
-        "See AP40 GROUP/SIZE for original part budgets and trial h." & vbCrLf & _
+        "See AP41 GROUP/SIZE for original part budgets and trial h." & vbCrLf & _
         "No mesh generated. Inspect geometry, bolt rims and matching interfaces."
 End Sub
 
