@@ -1,0 +1,762 @@
+' FEMAP 2501 - Budget Partition v4.0 (API Basic prototype)
+' Units are model length units; 0.001 = 1 mm in a metre model.
+' No STEP file required. No deletion, healing, meshing, or automatic rollback.
+' Preview first. Apply only to a saved geometry-only copy, before loads/BCs.
+' One cut per selected ORIGINAL body, all original bodies processed in one run.
+' Geometry ranking is heuristic; actual mesh count and quality are not guaranteed.
+' Closed curved edges and detected full-circle arc loops protected automatically.
+' Explicitly select any other critical curves; recognition is sampled and imperfect. 
+Option Explicit
+Const NS As Long = 16
+Dim stage As String
+
+Sub Main
+    Dim App As femap.model, mode As String
+    On Error GoTo Failed
+    Set App = feFemap()
+    mode = InputBox("1 = Plan automatic partitions and sizes (read only)" & vbCrLf & _
+        "2 = Apply automatic partitions and report child sizes" & vbCrLf & _
+        "3 = Audit mesh of one ORIGINAL part (select all children)" & vbCrLf & _
+        "4 = Local curve sizing / clear selected sizing", "Budget Partition v4.0", "1")
+    Select Case Trim(mode)
+        Case "1": Call BatchPlan(App, False)
+        Case "2": Call BatchPlan(App, True)
+        Case "3": Call AuditPart(App)
+        Case "4": Call LocalSize(App)
+    End Select
+    Exit Sub
+Failed:
+    MsgBox "Stopped at " & stage & vbCrLf & CStr(Err.Number) & ": " & Err.Description & vbCrLf & _
+        "If geometry was changed, inspect/reload saved model. No automatic rollback.", vbExclamation
+End Sub
+
+Function Positive(ByVal prompt As String, ByVal initial As String) As Double
+    Dim s As String
+    Do
+        s = InputBox(prompt, "Budget Partition v4.0", initial)
+        If Len(Trim(s)) = 0 Then Exit Function
+        If IsNumeric(s) Then
+            If CDbl(s) > 0 Then
+                Positive = CDbl(s)
+                Exit Function
+            End If
+        End If
+        MsgBox "Enter a positive number or Cancel."
+    Loop
+End Function
+
+Sub RequireOK(ByVal rc As Long)
+    If rc <> FE_OK Then Err.Raise 1001, "AutoPartition", "API return " & CStr(rc)
+End Sub
+
+Function CountEntities(App As femap.model, ByVal typ As Long) As Long
+    Dim s As femap.Set
+    Set s = App.feSet
+    s.AddAll(typ)
+    CountEntities = s.Count
+End Function
+
+Function Unmeshed(App As femap.model) As Boolean
+    Unmeshed = (CountEntities(App, FT_ELEM) = 0 And CountEntities(App, FT_NODE) = 0)
+    If Not Unmeshed Then MsgBox "Use an unmeshed model copy. No existing mesh will be deleted.", vbExclamation
+End Function
+
+Function MinD(ByVal a As Double, ByVal b As Double) As Double
+    MinD = a
+    If b < a Then MinD = b
+End Function
+
+Function MaxD(ByVal a As Double, ByVal b As Double) As Double
+    MaxD = a
+    If b > a Then MaxD = b
+End Function
+
+Sub LogLine(App As femap.model, ByVal msg As String)
+    App.feAppMessage(0, "AP40: " & msg)
+End Sub
+
+Function PropsOf(App As femap.model, ByVal sid As Long, ByRef v As Double, ByRef a As Double) As Boolean
+    Dim cg As Variant, inertia As Variant, rc As Long, sol As femap.Solid
+    On Error GoTo TryObject
+    v = 0: a = 0
+    rc = App.feMeasureSolidMassProp(sid, a, v, cg, inertia)
+    If rc = FE_OK And v > 0 And a > 0 Then
+        PropsOf = True
+        Exit Function
+    End If
+    GoTo ObjectCall
+TryObject:
+    Resume ObjectCall
+ObjectCall:
+    On Error GoTo Failed
+    v = 0: a = 0: cg = Empty: inertia = Empty
+    Set sol = App.feSolid
+    rc = sol.Get(sid)
+    If rc <> FE_OK Then Exit Function
+    rc = sol.MassProp(a, v, cg, inertia)
+    PropsOf = (rc = FE_OK And v > 0 And a > 0)
+    Exit Function
+Failed:
+    PropsOf = False
+End Function
+
+' Empirical estimate: volume term + surface resolution term + feature overhead.
+' These are not bounds on the actual HexMesh Bodies element count.
+Function EstimatedN(ByVal v As Double, ByVal a As Double, ByVal nc As Long, ByVal h As Double) As Double
+    EstimatedN = 2# * v / h^3 + 0.8 * a / h^2 + 0.5 * CDbl(nc)
+End Function
+
+Function SizeForBudget(ByVal v As Double, ByVal a As Double, ByVal nc As Long, ByVal budget As Double) As Double
+    Dim lo As Double, hi As Double, h As Double, i As Long
+    If budget <= 0.5 * nc Then Exit Function
+    hi = MaxD(v^(1#/3#), Sqr(a))
+    If hi <= 0 Then Exit Function
+    lo = hi * 0.0000001
+    Do While EstimatedN(v, a, nc, hi) > budget
+        hi = hi * 2#
+    Loop
+    For i = 1 To 60
+        h = (lo + hi) / 2#
+        If EstimatedN(v, a, nc, h) > budget Then
+            lo = h
+        Else
+            hi = h
+        End If
+    Next i
+    SizeForBudget = hi
+End Function
+
+Function CurveCount(App As femap.model, ByVal sid As Long) As Long
+    Dim cs As femap.Set
+    Set cs = App.feSet
+    Call RequireOK(cs.AddRule(sid, FGD_CURVE_ONSOLID))
+    CurveCount = cs.Count
+End Function
+
+Function SampleBody(App As femap.model, ByVal sid As Long, ByRef xyz() As Double, _
+        ByRef curved() As Boolean, ByRef curveIDs() As Long, ByRef nc As Long) As Boolean
+    Dim cs As femap.Set, cid As Long, i As Long, j As Long, k As Long, rc As Long
+    Dim ln As Double, chord As Double, p As Variant, seed(0 To 2) As Double
+    Set cs = App.feSet
+    stage = "Read solid boundary curves " & CStr(sid)
+    Call RequireOK(cs.AddRule(sid, FGD_CURVE_ONSOLID))
+    nc = cs.Count
+    If nc < 1 Then
+        Call LogLine(App, "No boundary curves found")
+        Exit Function
+    End If
+    ReDim xyz(0 To 2, 0 To NS, 1 To nc)
+    ReDim curved(1 To nc)
+    ReDim curveIDs(1 To nc)
+    cs.Reset
+    cid = cs.Next()
+    i = 0
+    Do While cid > 0
+        i = i + 1
+        curveIDs(i) = cid
+        ln = 0
+        rc = App.feMeasureCurve(-cid, ln)
+        If ln <= 0 Then
+            Call LogLine(App, "Curve length unavailable: id=" & CStr(cid) & " rc=" & CStr(rc))
+            Exit Function
+        End If
+        For j = 0 To NS
+            p = seed
+            ' Use 0 distance from each endpoint; avoid end-length roundoff.
+            If j = NS Then
+                rc = App.feCoordAlongCurve(cid, False, 0#, p)
+            Else
+                rc = App.feCoordAlongCurve(cid, True, ln * CDbl(j) / NS, p)
+            End If
+            If rc <> FE_OK Then
+                Call LogLine(App, "Curve sample failed: id=" & CStr(cid) & " sample=" & CStr(j) & " rc=" & CStr(rc))
+                Exit Function
+            End If
+            For k = 0 To 2
+                xyz(k, j, i) = p(k)
+            Next k
+        Next j
+        chord = 0
+        For k = 0 To 2
+            chord = chord + (xyz(k, NS, i) - xyz(k, 0, i)) ^ 2
+        Next k
+        curved(i) = (Sqr(chord) < ln * 0.99999)
+        cid = cs.Next()
+    Loop
+    SampleBody = (i = nc)
+End Function
+
+' Fit a circle to an edge's samples. This is purely geometry recognition;
+' no semantic distinction between bolt holes, bosses and circular fillets.
+Function FitCircle(xyz() As Double, ByVal i As Long, ByVal tol As Double, _
+        c() As Double, normal() As Double, ByRef radius As Double, ByRef arcLen As Double) As Boolean
+    Dim u(0 To 2) As Double, v(0 To 2) As Double, w(0 To 2) As Double
+    Dim x(0 To 2) As Double, y(0 To 2) As Double, a As Double, b As Double, ww As Double
+    Dim k As Long, j As Long, midI As Long, endI As Long
+    Dim rr As Double, dot As Double, d As Double, chord As Double, fitTol As Double
+    chord = 0
+    For k = 0 To 2
+        chord = chord + (xyz(k,NS,i)-xyz(k,0,i))^2
+    Next k
+    midI = NS/2: endI = NS
+    If Sqr(chord) <= tol Then midI = NS/4: endI = NS/2
+    For k = 0 To 2
+        u(k)=xyz(k,midI,i)-xyz(k,0,i)
+        v(k)=xyz(k,endI,i)-xyz(k,0,i)
+        a=a+u(k)^2: b=b+v(k)^2
+    Next k
+    w(0)=u(1)*v(2)-u(2)*v(1)
+    w(1)=u(2)*v(0)-u(0)*v(2)
+    w(2)=u(0)*v(1)-u(1)*v(0)
+    ww=w(0)^2+w(1)^2+w(2)^2
+    If a<=tol^2 Or b<=tol^2 Or ww<=a*b*0.0000000001 Then Exit Function
+    x(0)=v(1)*w(2)-v(2)*w(1): x(1)=v(2)*w(0)-v(0)*w(2): x(2)=v(0)*w(1)-v(1)*w(0)
+    y(0)=w(1)*u(2)-w(2)*u(1): y(1)=w(2)*u(0)-w(0)*u(2): y(2)=w(0)*u(1)-w(1)*u(0)
+    rr=0
+    For k=0 To 2
+        c(k)=xyz(k,0,i)+(a*x(k)+b*y(k))/(2#*ww)
+        normal(k)=w(k)/Sqr(ww)
+        rr=rr+(xyz(k,0,i)-c(k))^2
+    Next k
+    radius=Sqr(rr)
+    If radius<=tol Then Exit Function
+    fitTol=MaxD(tol,radius*0.0001)
+    arcLen=0
+    For j=0 To NS
+        rr=0: dot=0: d=0
+        For k=0 To 2
+            rr=rr+(xyz(k,j,i)-c(k))^2
+            dot=dot+(xyz(k,j,i)-c(k))*normal(k)
+            If j>0 Then d=d+(xyz(k,j,i)-xyz(k,j-1,i))^2
+        Next k
+        If Abs(Sqr(rr)-radius)>fitTol Or Abs(dot)>fitTol Then Exit Function
+        arcLen=arcLen+Sqr(d)
+    Next j
+    FitCircle=True
+End Function
+
+' Join co-circular arcs only when their endpoints pair and length approximates
+' one circumference. Closed circular bosses may also be protected. Sampled,
+' not exact, and incomplete/noncircular rims still need explicit selection.
+Sub ProtectCircleLoops(xyz() As Double, curved() As Boolean, ByVal nc As Long, _
+        ByVal tol As Double, keep() As Boolean, ByRef nLoops As Long, ByRef nEdges As Long)
+    Dim centres() As Double, normals() As Double, radii() As Double, lengths() As Double
+    Dim groups() As Long, members() As Long, groupLen() As Double, representative() As Long
+    Dim c(0 To 2) As Double, n(0 To 2) As Double, r As Double, ln As Double
+    Dim i As Long, j As Long, k As Long, g As Long, ng As Long, refID As Long
+    Dim d As Double, dot As Double, t As Double, endI As Long, endJ As Long, hits As Long
+    Dim good As Boolean, closed As Boolean
+    ReDim centres(0 To 2,1 To nc): ReDim normals(0 To 2,1 To nc)
+    ReDim radii(1 To nc): ReDim lengths(1 To nc): ReDim groups(1 To nc)
+    ReDim members(1 To nc): ReDim groupLen(1 To nc): ReDim representative(1 To nc)
+    For i=1 To nc
+        If curved(i) Then
+            If FitCircle(xyz,i,tol,c,n,r,ln) Then
+                radii(i)=r: lengths(i)=ln
+                For k=0 To 2
+                    centres(k,i)=c(k): normals(k,i)=n(k)
+                Next k
+                g=0
+                For j=1 To ng
+                    refID=representative(j)
+                    t=MaxD(tol,r*0.0001)
+                    If Abs(r-radii(refID))<=t Then
+                        d=0: dot=0
+                        For k=0 To 2
+                            d=d+(c(k)-centres(k,refID))^2
+                            dot=dot+n(k)*normals(k,refID)
+                        Next k
+                        If Sqr(d)<=t And Abs(dot)>=0.99999 Then
+                            g=j
+                            Exit For
+                        End If
+                    End If
+                Next j
+                If g=0 Then
+                    ng=ng+1: g=ng: representative(g)=i
+                End If
+                groups(i)=g: members(g)=members(g)+1: groupLen(g)=groupLen(g)+ln
+            End If
+        End If
+    Next i
+    For g=1 To ng
+        refID=representative(g): r=radii(refID)
+        t=MaxD(tol,r*0.0001)
+        ' Polyline length differs from exact circumference by at most ~0.7%
+        ' for a single circle sampled at NS=16. Allow 1.5% for grouped arcs.
+        If Abs(groupLen(g)/(6.28318530717959*r)-1#)<=0.015 Then
+            good=True
+            For i=1 To nc
+                If groups(i)=g Then
+                    For endI=0 To NS Step NS
+                        hits=0
+                        For j=1 To nc
+                            If groups(j)=g Then
+                                For endJ=0 To NS Step NS
+                                    If j<>i Or endI<>endJ Then
+                                        d=0
+                                        For k=0 To 2
+                                            d=d+(xyz(k,endI,i)-xyz(k,endJ,j))^2
+                                        Next k
+                                        If Sqr(d)<=t Then hits=hits+1
+                                    End If
+                                Next endJ
+                            End If
+                        Next j
+                        If hits<>1 Then good=False
+                    Next endI
+                End If
+            Next i
+            If good Then
+                nLoops=nLoops+1
+                For i=1 To nc
+                    If groups(i)=g Then
+                        keep(i)=True: nEdges=nEdges+1
+                    End If
+                Next i
+            End If
+        End If
+    Next g
+End Sub
+
+' Evaluate a candidate plane using cached curve samples, not CAD booleans.
+' The span/feature fractions are proxies, NOT estimates of child volume.
+' Reject protected edge contact, end slivers and too many crossed edges.
+' Penalize crossings of ordinary curved edges; prefer existing step alignment.
+Sub EvaluatePlane(xyz() As Double, curved() As Boolean, keep() As Boolean, _
+        ByVal nc As Long, p As Variant, n As Variant, ByVal minSpan As Double, _
+        ByVal clearance As Double, ByVal maxCross As Long, ByVal source As String, _
+        ByRef bestScore As Double, ByRef bestP As Variant, ByRef bestN As Variant, _
+        ByRef bestSource As String, ByRef bestCross As Long, ByRef bestCurved As Long, _
+        ByRef tried As Long, ByRef eligible As Long, ByRef blocked As Long, _
+        ByRef badSpan As Long, ByRef badCross As Long)
+    Dim i As Long, j As Long, k As Long, crosses As Long, curvedCross As Long, touch As Long
+    Dim d As Double, cl As Double, ch As Double, lo As Double, hi As Double
+    Dim tol As Double, bal As Double, f As Double, w As Double, wl As Double, wr As Double
+    Dim featureBal As Double, contrast As Double, score As Double, spanFraction As Double
+    Dim isBlocked As Boolean
+    tried = tried + 1
+    tol = minSpan * 0.00001
+    lo = 1E+99: hi = -1E+99
+    For i = 1 To nc
+        cl = 1E+99: ch = -1E+99
+        For j = 0 To NS
+            d = 0
+            For k = 0 To 2
+                d = d + (xyz(k, j, i) - p(k)) * n(k)
+            Next k
+            cl = MinD(cl, d): ch = MaxD(ch, d)
+        Next j
+        lo = MinD(lo, cl): hi = MaxD(hi, ch)
+        If cl < -tol And ch > tol Then
+            crosses = crosses + 1
+            If curved(i) Then curvedCross = curvedCross + 1
+        End If
+        If Abs(cl) <= tol Or Abs(ch) <= tol Then touch = touch + 1
+        If keep(i) And cl <= clearance And ch >= -clearance Then isBlocked = True
+        w = 1#
+        If curved(i) Then w = 2#
+        ' A straddling edge contributes to both sides, weighted by projected extent.
+        f = 0.5
+        If ch < -tol Then
+            f = 1#
+        ElseIf cl > tol Then
+            f = 0#
+        ElseIf ch - cl > tol Then
+            f = MaxD(0#, MinD(1#, -cl / (ch - cl)))
+        End If
+        wl = wl + w * f: wr = wr + w * (1# - f)
+    Next i
+    If isBlocked Then
+        blocked = blocked + 1
+        Exit Sub
+    End If
+    If lo > -minSpan Or hi < minSpan Then
+        badSpan = badSpan + 1
+        Exit Sub
+    End If
+    If crosses > maxCross Then
+        badCross = badCross + 1
+        Exit Sub
+    End If
+    spanFraction = -lo / (hi - lo)
+    bal = 2# * MinD(spanFraction, 1# - spanFraction)
+    featureBal = 2# * MinD(wl, wr) / (wl + wr)
+    If bal < 0.35 Or featureBal < 0.24 Then
+        badSpan = badSpan + 1
+        Exit Sub
+    End If
+    contrast = Abs(wl / (wl + wr) - spanFraction)
+    ' For moderately simple bodies, require some geometric segregation.
+    If nc < 200 And contrast < 0.1 Then
+        badSpan = badSpan + 1
+        Exit Sub
+    End If
+    score = bal * Sqr(featureBal) * (1# + contrast) * (1# + MinD(CDbl(touch), 12#)/24#)
+    score = score / (1# + CDbl(crosses)/12# + CDbl(curvedCross)/5#)
+    ' Very expensive intersections and near-end cuts are undesirable.
+    If score < 0.12 Then
+        badCross = badCross + 1
+        Exit Sub
+    End If
+    eligible = eligible + 1
+    If score > bestScore Then
+        bestScore = score: bestP = p: bestN = n: bestSource = source
+        bestCross = crosses: bestCurved = curvedCross
+    End If
+End Sub
+
+' Existing planar faces, offsets on either side, and interior global-axis planes.
+' One best cut per parent; not a general all-hex decomposition algorithm.
+Function FindPlan(App As femap.model, ByVal sid As Long, ByVal h As Double, _
+        ByVal minSpan As Double, ByVal clearance As Double, ByVal maxCross As Long, ByVal minFaces As Long, _
+        protectedIDs() As Long, ByVal np As Long, ByRef bestP As Variant, _
+        ByRef bestN As Variant, ByRef bestSource As String, ByRef bestScore As Double) As Boolean
+    Dim xyz() As Double, curved() As Boolean, curveIDs() As Long, keep() As Boolean
+    Dim fs As femap.Set, edges As femap.Set, nc As Long, fid As Long, cid As Long, rc As Long
+    Dim i As Long, j As Long, k As Long, q As Long, ncirc As Long, nmanual As Long, nLoops As Long, nLoopEdges As Long
+    Dim p As Variant, n As Variant, baseP As Variant, seed(0 To 2) As Double
+    Dim chord As Double, dev As Double, mag As Double, off As Double, area As Double
+    Dim lo(0 To 2) As Double, hi(0 To 2) As Double
+    Dim tried As Long, eligible As Long, blocked As Long, badSpan As Long, badCross As Long
+    Dim bestCross As Long, bestCurved As Long, offIndex As Long
+    bestScore = 0: bestSource = ""
+    If Not SampleBody(App, sid, xyz, curved, curveIDs, nc) Then Exit Function
+    Set fs = App.feSet: Set edges = App.feSet
+    Call RequireOK(fs.AddRule(sid, FGD_SURFACE_ONSOLID))
+    ReDim keep(1 To nc)
+    For k = 0 To 2
+        lo(k) = 1E+99: hi(k) = -1E+99
+    Next k
+    For i = 1 To nc
+        chord = 0
+        For k = 0 To 2
+            chord = chord + (xyz(k, NS, i) - xyz(k, 0, i))^2
+            For j = 0 To NS
+                lo(k) = MinD(lo(k), xyz(k, j, i))
+                hi(k) = MaxD(hi(k), xyz(k, j, i))
+            Next j
+        Next k
+        ' Closed curved edge = possible full-circle bolt rim, not a proven hole.
+        If curved(i) And Sqr(chord) <= minSpan * 0.00001 Then
+            keep(i) = True: ncirc = ncirc + 1
+        End If
+        For q = 1 To np
+            If curveIDs(i) = protectedIDs(q) Then
+                keep(i) = True: nmanual = nmanual + 1
+                Exit For
+            End If
+        Next q
+    Next i
+    Call ProtectCircleLoops(xyz,curved,nc,minSpan*0.00001,keep,nLoops,nLoopEdges)
+    Call LogLine(App, "solid=" & CStr(sid) & " faces=" & CStr(fs.Count) & " curves=" & CStr(nc) & _
+        " closedCurved=" & CStr(ncirc) & " circleLoops=" & CStr(nLoops) & " loopEdges=" & CStr(nLoopEdges) & _
+        " manualProtected=" & CStr(nmanual) & " h=" & CStr(h))
+    If fs.Count < minFaces Or nc < 40 Then
+        Call LogLine(App, "KEEP: simple body by topology heuristic; no automatic cut.")
+        Exit Function
+    End If
+    For k = 0 To 2
+        For j = 2 To 8
+            p = seed: n = seed
+            p(k) = lo(k) + (hi(k) - lo(k)) * CDbl(j)/10#
+            n(k) = 1#
+            Call EvaluatePlane(xyz, curved, keep, nc, p, n, minSpan, clearance, maxCross, _
+                "axis=" & CStr(k+1) & " fraction=" & CStr(CDbl(j)/10#), bestScore, bestP, bestN, bestSource, _
+                bestCross, bestCurved, tried, eligible, blocked, badSpan, badCross)
+        Next j
+    Next k
+    fs.Reset: fid = fs.Next()
+    Do While fid > 0
+        stage = "Read planar face " & CStr(fid)
+        n = seed: dev = 180#
+        rc = App.feSurfaceNormalDeviation(-fid, n, dev)
+        If rc = FE_OK And Abs(dev) <= 0.1 Then
+            mag = Sqr(n(0)^2 + n(1)^2 + n(2)^2)
+            If mag > 0.00001 Then
+                For k = 0 To 2
+                    n(k) = n(k)/mag
+                Next k
+                area = 0: rc = App.feMeasureSurfaceArea(-fid, area)
+                If rc = FE_OK And area >= minSpan^2 * 0.1 Then
+                    edges.Clear
+                    rc = edges.AddRule(fid, FGD_CURVE_ONSURFACE)
+                    If rc = FE_OK And edges.Count > 0 Then
+                        edges.Reset: cid = edges.Next()
+                        baseP = seed
+                        rc = App.feCoordCurveMidpoint(cid, baseP)
+                        If rc = FE_OK Then
+                            For offIndex = -1 To 1
+                                p = seed: off = CDbl(offIndex)*h*0.5
+                                For k = 0 To 2
+                                    p(k) = baseP(k) + off*n(k)
+                                Next k
+                                Call EvaluatePlane(xyz, curved, keep, nc, p, n, minSpan, clearance, maxCross, _
+                                    "face=" & CStr(fid) & " offset=" & CStr(off), bestScore, bestP, bestN, bestSource, _
+                                    bestCross, bestCurved, tried, eligible, blocked, badSpan, badCross)
+                            Next offIndex
+                        End If
+                    End If
+                End If
+            End If
+        End If
+        fid = fs.Next()
+    Loop
+    Call LogLine(App, "summary solid=" & CStr(sid) & " tried=" & CStr(tried) & " eligible=" & CStr(eligible) & _
+        " protectedReject=" & CStr(blocked) & " spanOrFeatureReject=" & CStr(badSpan) & " crossingOrScoreReject=" & CStr(badCross))
+    If bestScore > 0 Then
+        Call LogLine(App, "PLAN solid=" & CStr(sid) & " " & bestSource & " score=" & Format(bestScore,"0.0000") & _
+            " crosses=" & CStr(bestCross) & " curvedCross=" & CStr(bestCurved))
+        Call LogLine(App, "plane point=" & CStr(bestP(0)) & ", " & CStr(bestP(1)) & ", " & CStr(bestP(2)) & _
+            " normal=" & CStr(bestN(0)) & ", " & CStr(bestN(1)) & ", " & CStr(bestN(2)))
+        FindPlan = True
+    Else
+        Call LogLine(App, "KEEP: no candidate passed geometric filters.")
+    End If
+End Function
+
+' One committed matched cut. Verify IDs and exact measured volume afterwards.
+' If a check fails, stop; no further cuts, no silent fallback, no automatic undo.
+Sub CommitCut(App As femap.model, ByVal sid As Long, p As Variant, n As Variant, _
+        ByVal oldVol As Double, ByRef child1 As Long, ByRef child2 As Long)
+    Dim before As femap.Set, after As femap.Set, added As femap.Set, lost As femap.Set
+    Dim sol As femap.Solid, rc As Long, count0 As Long, v1 As Double, v2 As Double, a As Double, v As Double
+    Dim pt(0 To 2) As Double, norm(0 To 2) As Double, k As Long
+    stage = "Verify parent before cut " & CStr(sid)
+    If Not PropsOf(App, sid, v, a) Then Err.Raise 1002, "BudgetPartition", "Parent unavailable."
+    If Abs(v-oldVol)>oldVol*0.0001 Then Err.Raise 1003, "BudgetPartition", "Parent geometry changed since scan."
+    Set before = App.feSet: Set after = App.feSet: Set added = App.feSet: Set lost = App.feSet
+    Set sol = App.feSolid
+    before.AddAll(FT_SOLID): count0 = before.Count
+    For k = 0 To 2
+        pt(k) = p(k): norm(k) = n(k)
+    Next k
+    stage = "Matched slice parent " & CStr(sid)
+    rc = App.feSolidSliceMatch(-sid, pt, norm, False)
+    Call RequireOK(rc)
+    after.AddAll(FT_SOLID): added.AddAll(FT_SOLID)
+    added.RemoveSet(before.ID)
+    Call RequireOK(lost.AddSet(before.ID))
+    lost.RemoveSet(after.ID)
+    If lost.Count > 1 Then Err.Raise 1004, "BudgetPartition", "Unexpected deleted solids. Reload copy."
+    If lost.Count = 1 Then
+        lost.Reset
+        If lost.Next() <> sid Then Err.Raise 1005, "BudgetPartition", "Unrelated solid lost. Reload copy."
+    End If
+    If after.Count <> count0 + 1 Then Err.Raise 1006, "BudgetPartition", "Expected exactly two children. Reload copy."
+    If sol.Get(sid) = FE_OK Then added.Add(sid)
+    If added.Count <> 2 Then Err.Raise 1007, "BudgetPartition", "Cannot identify children. Reload copy."
+    added.Reset: child1 = added.Next(): child2 = added.Next()
+    If Not PropsOf(App, child1, v1, a) Then Err.Raise 1008, "BudgetPartition", "Child 1 properties unavailable."
+    If Not PropsOf(App, child2, v2, a) Then Err.Raise 1009, "BudgetPartition", "Child 2 properties unavailable."
+    Call LogLine(App, "CUT parent=" & CStr(sid) & " children=" & CStr(child1) & "," & CStr(child2) & _
+        " measured volume fractions=" & Format(v1/oldVol,"0.000") & "," & Format(v2/oldVol,"0.000"))
+    If Abs(v1+v2-oldVol)>oldVol*0.0001 Then Err.Raise 1010, "BudgetPartition", "Volume conservation failed. Reload copy."
+    If MinD(v1,v2)<0.08*oldVol Then Err.Raise 1011, "BudgetPartition", "Child less than 8% of parent volume. Reload copy."
+    App.feViewRegenerate(0)
+End Sub
+
+Sub ReportSizes(App As femap.model, ByVal parent As Long, ByVal c1 As Long, ByVal c2 As Long, ByVal budget As Double)
+    Dim v1 As Double, v2 As Double, a1 As Double, a2 As Double, n1 As Long, n2 As Long
+    Dim w1 As Double, b1 As Double, b2 As Double, h1 As Double, h2 As Double, commonH As Double
+    If Not PropsOf(App,c1,v1,a1) Then Err.Raise 1012, "BudgetPartition", "Cannot measure body for sizing."
+    n1 = CurveCount(App,c1)
+    If c2 = 0 Then
+        h1 = SizeForBudget(v1,a1,n1,0.85*budget)
+        Call LogLine(App, "SIZE parent=" & CStr(parent) & " body=" & CStr(c1) & " budget=" & CStr(budget) & _
+            " trial_h=" & CStr(h1) & " (model units; 15% reserve)")
+        If h1 <= 0 Then Call LogLine(App, "WARNING: feature overhead exceeds trial budget; no size recommendation.")
+        If h1 > v1/a1 Then Call LogLine(App, "CHECK THIN WALLS: trial h exceeds V/A scale; use direction/local controls, not uniform refinement.")
+        Exit Sub
+    End If
+    If Not PropsOf(App,c2,v2,a2) Then Err.Raise 1013, "BudgetPartition", "Cannot measure second child."
+    n2 = CurveCount(App,c2)
+    ' Allocate the ORIGINAL part budget between children, not 10000 each.
+    w1 = 0.45*v1/(v1+v2) + 0.25*a1/(a1+a2) + 0.3*CDbl(n1)/MaxD(1#,CDbl(n1)+n2)
+    w1 = MaxD(0.15, MinD(0.85,w1))
+    b1 = Fix(budget*w1): b2 = budget-b1
+    h1 = SizeForBudget(v1,a1,n1,0.85*b1)
+    h2 = SizeForBudget(v2,a2,n2,0.85*b2)
+    commonH = SizeForBudget(v1+v2,a1+a2,n1+n2,0.85*budget)
+    Call LogLine(App, "SIZE parent=" & CStr(parent) & " child=" & CStr(c1) & " budget=" & CStr(b1) & " trial_h=" & CStr(h1))
+    Call LogLine(App, "SIZE parent=" & CStr(parent) & " child=" & CStr(c2) & " budget=" & CStr(b2) & " trial_h=" & CStr(h2))
+    Call LogLine(App, "GROUP parent=" & CStr(parent) & " select children " & CStr(c1) & "," & CStr(c2) & _
+        " together for first HexMesh Bodies trial; common_h=" & CStr(commonH) & "; total target=" & CStr(budget))
+    If h1 <= 0 Or h2 <= 0 Or commonH <= 0 Then Call LogLine(App, "WARNING: feature overhead exceeds budget; no feasible estimate.")
+    If h1 > v1/a1 Or h2 > v2/a2 Then Call LogLine(App, "CHECK THIN WALLS: one or more trial h exceed V/A scale; inspect actual wall thickness.")
+    Call LogLine(App, "Regional h values are planning hints; preserve matching interfaces. Do not separately mesh and blindly merge.")
+End Sub
+
+Sub BatchPlan(App As femap.model, ByVal doCut As Boolean)
+    Dim selected As femap.Set, protectedSet As femap.Set, cs As femap.Set
+    Dim ids() As Long, pid() As Long, nSel As Long, np As Long, i As Long, q As Long, k As Long, id As Long
+    Dim budget As Double, minSpan As Double, clearance As Double, maxCross As Double, h As Double, minFaces As Double
+    Dim vols() As Double, areas() As Double, planned() As Boolean, scores() As Double
+    Dim pp() As Variant, pn() As Variant, sources() As String
+    Dim point As Variant, normal As Variant, source As String, score As Double
+    Dim c1 As Long, c2 As Long, nCuts As Long, nPlans As Long, choice As Long
+    Dim foundManual As Long, nOnSelected As Long
+    If doCut Then
+        If Not Unmeshed(App) Then Exit Sub
+        If MsgBox("Use a SAVED geometry-only copy, before loads/constraints. No undo or rollback. Continue?", _
+            vbYesNo Or vbExclamation Or vbDefaultButton2) <> vbYes Then Exit Sub
+    End If
+    budget = Positive("Target elements per ORIGINAL selected solid, including children", "10000")
+    If budget < 100 Or budget <> Fix(budget) Then Exit Sub
+    minSpan = Positive("Minimum projected span on EACH side (model units; m: 0.0025=2.5mm)","0.0025")
+    If minSpan <= 0 Then Exit Sub
+    clearance = Positive("Clearance from protected curves (model units; m: 0.0002=0.2mm)","0.0002")
+    If clearance <= 0 Then Exit Sub
+    maxCross = Positive("Maximum crossed curves per plane (ordinary curved edges are penalized)","80")
+    If maxCross < 1 Or maxCross > 10000 Or maxCross <> Fix(maxCross) Then Exit Sub
+    minFaces = Positive("Minimum faces for automatic cutting (150 = conservative; 20 = permissive)","150")
+    If minFaces < 6 Or minFaces > 100000 Or minFaces <> Fix(minFaces) Then Exit Sub
+    Set selected = App.feSet: stage = "Select original bodies"
+    If selected.Select(FT_SOLID, True, "Select ORIGINAL solids to plan (e.g. all four)") <> FE_OK Then Exit Sub
+    nSel = selected.Count
+    If nSel = 0 Then Exit Sub
+    ReDim ids(1 To nSel): ReDim vols(1 To nSel): ReDim areas(1 To nSel)
+    ReDim planned(1 To nSel): ReDim scores(1 To nSel): ReDim pp(1 To nSel): ReDim pn(1 To nSel): ReDim sources(1 To nSel)
+    selected.Reset
+    For i = 1 To nSel
+        ids(i) = selected.Next()
+    Next i
+    ReDim pid(1 To 1)
+    choice = MsgBox("Closed curves and detected full-circle arc loops are protected (not proven bolt holes)." & vbCrLf & _
+        "Add explicit critical curves, including any unrecognized bolt rims?" & vbCrLf & _
+        "Yes=select; No=automatic loop protection only; Cancel=stop.", vbYesNoCancel Or vbQuestion Or vbDefaultButton1)
+    If choice = vbCancel Then Exit Sub
+    If choice = vbYes Then
+        Set protectedSet = App.feSet
+        If protectedSet.Select(FT_CURVE,True,"Select critical boundary curves on selected solids") <> FE_OK Then Exit Sub
+        np = protectedSet.Count
+        If np = 0 Then Exit Sub
+        ReDim pid(1 To np): protectedSet.Reset
+        For q = 1 To np
+            pid(q) = protectedSet.Next()
+        Next q
+        ' Every explicitly protected ID must belong to at least one original body.
+        Set cs = App.feSet
+        For i = 1 To nSel
+            Call RequireOK(cs.AddRule(ids(i),FGD_CURVE_ONSOLID))
+        Next i
+        For q = 1 To np
+            foundManual = 0: cs.Reset: id = cs.Next()
+            Do While id > 0
+                If id = pid(q) Then
+                    foundManual = 1
+                    Exit Do
+                End If
+                id = cs.Next()
+            Loop
+            nOnSelected = nOnSelected + foundManual
+        Next q
+        If nOnSelected <> np Then
+            MsgBox "A protected curve is not on selected solids. Select attached/imprinted curves, not free curves."
+            Exit Sub
+        End If
+    End If
+    Call LogLine(App,"START original bodies=" & CStr(nSel) & " budget each=" & CStr(budget))
+    ' Scan all original geometry BEFORE changing any topology.
+    For i = 1 To nSel
+        stage = "Measure solid " & CStr(ids(i))
+        If Not PropsOf(App,ids(i),vols(i),areas(i)) Then Err.Raise 1014,"BudgetPartition","Volume/area unavailable. No cut attempted."
+        h = SizeForBudget(vols(i),areas(i),CurveCount(App,ids(i)),0.85*budget)
+        Call ReportSizes(App,ids(i),ids(i),0,budget)
+        If h > 0 Then
+            planned(i) = FindPlan(App,ids(i),h,minSpan,clearance,CLng(maxCross),CLng(minFaces),pid,np,point,normal,source,score)
+            If planned(i) Then
+                pp(i) = point: pn(i) = normal: sources(i) = source: scores(i) = score
+                nPlans = nPlans+1
+            End If
+        End If
+    Next i
+    If Not doCut Or nPlans = 0 Then
+        MsgBox "Scan complete. Candidate bodies: " & CStr(nPlans) & "/" & CStr(nSel) & vbCrLf & _
+            "See AP40 PLAN and SIZE in Messages. No geometry changed."
+        Exit Sub
+    End If
+    If MsgBox("Apply " & CStr(nPlans) & " planned cuts? One per original body. See AP40 PLAN in Messages." & vbCrLf & _
+        "No rollback. Continue only on saved copy.",vbYesNo Or vbExclamation Or vbDefaultButton2) <> vbYes Then Exit Sub
+    For i = 1 To nSel
+        If planned(i) Then
+            point = pp(i): normal = pn(i)
+            Call CommitCut(App,ids(i),point,normal,vols(i),c1,c2)
+            nCuts = nCuts+1
+            Call ReportSizes(App,ids(i),c1,c2,budget)
+        Else
+            Call ReportSizes(App,ids(i),ids(i),0,budget)
+        End If
+    Next i
+    MsgBox "Cuts performed: " & CStr(nCuts) & vbCrLf & _
+        "See AP40 GROUP/SIZE for original part budgets and trial h." & vbCrLf & _
+        "No mesh generated. Inspect geometry, bolt rims and matching interfaces."
+End Sub
+
+Sub AuditPart(App As femap.model)
+    Dim s As femap.Set, elems As femap.Set, sid As Long, rc As Long, n As Long
+    Dim budget As Double, h As Double, scale As Double, nextH As Double
+    budget = Positive("Target elements for ONE ORIGINAL part, including all children","10000")
+    If budget <= 0 Then Exit Sub
+    h = Positive("Actual trial target size used for this group (model units)","0.0035")
+    If h <= 0 Then Exit Sub
+    Set s = App.feSet: Set elems = App.feSet
+    If s.Select(FT_SOLID,True,"Select all bodies belonging to ONE original part") <> FE_OK Then Exit Sub
+    If s.Count = 0 Then Exit Sub
+    s.Reset: sid = s.Next()
+    Do While sid > 0
+        stage = "Count associated elements on solid " & CStr(sid)
+        rc = elems.AddRule(sid,FGD_ELEM_ATSOLID)
+        Call RequireOK(rc)
+        sid = s.Next()
+    Loop
+    n = elems.Count
+    Call LogLine(App,"AUDIT associated elements=" & CStr(n) & " target=" & CStr(budget))
+    If n <= 0 Then
+        MsgBox "No associated elements found. Check meshing/associativity. Not proof of zero elements."
+        Exit Sub
+    End If
+    If n > budget Then
+        scale = MinD(2#,MaxD(1.05,(CDbl(n)/(0.9*budget))^0.4))
+        nextH = h*scale
+        Call LogLine(App,"AUDIT over budget; next_trial_h=" & CStr(nextH) & " (heuristic; verify thickness and local features)")
+        MsgBox "Associated elements: " & CStr(n) & vbCrLf & "Next trial h: " & CStr(nextH) & vbCrLf & _
+            "Do not blindly coarsen thin walls or bolt regions. No automatic remesh."
+    Else
+        MsgBox "Associated elements: " & CStr(n) & " / " & CStr(budget) & vbCrLf & _
+            "Check all elements are associated, thickness, bolt nodes, Jacobian and convergence."
+    End If
+End Sub
+
+Sub LocalSize(App As femap.model)
+    Dim cs As femap.Set, choice As String, v As Double, n As Long, rc As Long
+    If Not Unmeshed(App) Then Exit Sub
+    choice = InputBox("1 = Set number of divisions on selected curves" & vbCrLf & _
+        "2 = Set local spacing on selected curves" & vbCrLf & _
+        "3 = Clear old sizing on selected curves", "Selective mesh control", "1")
+    If choice <> "1" And choice <> "2" And choice <> "3" Then Exit Sub
+    Set cs = App.feSet
+    If cs.Select(FT_CURVE, True, "Select ONLY curves to change") <> FE_OK Then Exit Sub
+    If cs.Count = 0 Then Exit Sub
+    Select Case choice
+        Case "1"
+            v = Positive("Divisions PER curve (2 for thickness; 6-8 for single full circle (check convergence))", "2")
+            If v < 1 Or v > 1000 Or v <> Fix(v) Then Exit Sub
+            n = CLng(v)
+        Case "2"
+            v = Positive("Local spacing in model units (m)", "0.002")
+            If v <= 0 Then Exit Sub
+        Case "3"
+            n = -1
+    End Select
+    If MsgBox("Change sizing on " & CStr(cs.Count) & " selected curves?", vbYesNo Or vbQuestion) <> vbYes Then Exit Sub
+    stage = "Set curve sizing"
+    If choice = "2" Then
+        rc = App.feMeshSizeCurve(cs.ID, 0, v, 1, 3, 1, 0, 0, 1#, 0, False)
+    Else
+        rc = App.feMeshSizeCurve(cs.ID, n, 0#, 0, 0, 0, 0, 0, 1#, 0, False)
+    End If
+    Call RequireOK(rc)
+    App.feViewRegenerate(0)
+    MsgBox "Sizing updated. HexMesh Bodies: enable Use Curve Sizing; verify actual mesh."
+End Sub
