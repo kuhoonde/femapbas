@@ -1,0 +1,771 @@
+' FEMAP 2501 - Plate AutoFill V1.2 (API Basic / WinWrap)
+' Select ONE planar CAD surface and the existing LINEAR Plate property.
+' Existing skin elements must already exist on the solid cut face.
+' Fills bounded internal free-edge loops using existing corner node IDs.
+' V1.1: attach existing + new plates to selected Surface after topology check.
+' V1.2: expand all colon-separated executable statements for WinWrap compatibility.
+' Attach only newly created nodes; never reassign pre-existing node geometry.
+' No merge, no geometry change, no solid/midside deletion, no offset change.
+' Save a copy of the model before running. API calls not run-tested in FEMAP.
+' ============================================================
+' FEMAP Plate AutoFill V1.2
+' ============================================================
+'
+' [프로그램 목적]
+'
+' 복잡한 격자 및 리브 구조의 Solid-Shell 혼합 모델에서
+' 기존 Solid Mesh의 경계 노드를 활용하여 바닥 Plate
+' 요소를 자동으로 생성하는 FEMAP API Basic 프로그램.
+'
+' 광학 벤치, 경량화 구조물, 항공우주 구조물 등의
+' 요소 수 절감 및 모델링 작업 시간 단축을 목적으로 함.
+'
+' [주요 기능]
+'
+' - 선택한 Surface 기준 기존 Skin Plate 자동 탐색
+' - Free Edge 및 닫힌 내부 경계 자동 검출
+' - 격자 내부 빈 공간 일괄 Plate Mesh 생성
+' - 기존 경계 노드 ID 재사용
+' - Quad 위주의 Linear Plate 요소 생성
+' - 기존 Solid Mesh 및 형상 유지
+' - CAD 볼트 구멍 보호
+' - 선택한 Surface에 Plate 요소 자동 귀속
+' - 기존 노드의 Geometry Association 유지
+' - 메시 생성 후 연결성 검사
+' - 메시 생성 전 분석 및 확인 기능
+'
+' [사용 방법]
+'
+' 1. 바닥판과 격자 Solid 형상 분리
+' 2. HexMesh Bodies로 격자 Solid Mesh 생성
+' 3. Edge/Skin Elements로 격자 밑면 Plate 생성
+' 4. Skin Plate를 Linear 요소로 변경
+' 5. 본 BAS 프로그램 실행
+' 6. 바닥판 전체 Surface 선택
+' 7. 기존 Skin Plate Property 선택
+' 8. 평면 탐색 공차 입력
+' 9. 자동 검출 결과 확인 후 메시 생성
+' 10. 생성된 요소의 연결성 및 품질 확인
+'
+' [기대 효과]
+'
+' - 복잡한 격자 구조의 메시 요소 수 절감
+' - 반복적인 Plate Mesh 생성 작업 자동화
+' - Solid와 Plate 사이의 공통 노드 연결
+' - Glue 및 RBE2 사용 최소화
+' - 기존 Solid의 Parabolic 요소 유지
+' - 전처리 작업 시간 단축
+'
+' [제한 사항 및 주의 사항]
+'
+' - 한 번에 하나의 평면 Surface를 대상으로 실행
+' - 완전히 닫힌 내부 경계 영역만 자동 메시 생성
+' - 실제 CAD 홀 주변 영역은 생성 대상에서 제외될 수 있음
+' - Solid 접촉부 Midside Node 제거는 별도 수행
+' - Plate 두께 및 Z-Offset은 별도 설정
+' - 요소 품질 및 구조적 강성 검증 필요
+' - 실행 전 반드시 기존 모델 백업 권장
+'
+' [버전 이력]
+'
+' V1.0 : 격자 내부 Plate Mesh 자동 생성
+' V1.1 : Surface 자동 귀속 및 귀속 결과 검사 추가
+' V1.2 : API Basic 문법 호환성 개선
+'
+' [개발 환경]
+'
+' Software : Siemens FEMAP 2501
+' Language : FEMAP API Basic (WinWrap Basic)
+' Units    : Meter (m)
+' Status   : Experimental Version
+'
+' ============================================================
+Option Explicit
+
+Dim gApp As femap.model
+Dim gSurf As femap.Surface
+Dim gNode As femap.Node
+Dim gXYZ As Object
+Dim gBase As Variant, gNorm As Variant
+Dim gU As Long, gV As Long
+Dim gTol As Double
+
+Sub Main
+    On Error GoTo Failed
+    Set gApp = feFemap()
+    Set gSurf = gApp.feSurface
+    Set gNode = gApp.feNode
+    Set gXYZ = CreateObject("Scripting.Dictionary")
+    Dim ss As femap.Set, ps As femap.Set, pr As femap.Prop
+    Set ss = gApp.feSet
+    Set ps = gApp.feSet
+    Set pr = gApp.feProp
+    Dim rc As Long, sid As Long, pid As Long, txt As String
+    rc = ss.Select(FT_SURFACE, True, "PAF: Select ONE full plate surface at solid cut plane")
+    If rc <> FE_OK Then Exit Sub
+    If ss.Count <> 1 Then
+        MsgBox "Select exactly one complete planar plate surface."
+        Exit Sub
+    End If
+    sid = ss.First
+    If gSurf.Get(sid) <> FE_OK Then Exit Sub
+    rc = gSurf.Planar(gBase, gNorm)
+    If rc <> FE_OK Then
+        MsgBox "PAF: selected surface must be a planar CAD surface."
+        Exit Sub
+    End If
+    Dim mag As Double, k As Long
+    mag = Sqr(gNorm(0)^2 + gNorm(1)^2 + gNorm(2)^2)
+    If mag < 0.000000000001 Then Exit Sub
+    For k = 0 To 2
+        gNorm(k) = gNorm(k) / mag
+    Next k
+    ' Drop dominant normal axis; the projection is nonsingular.
+    k = 0
+    If Abs(gNorm(1)) > Abs(gNorm(k)) Then k = 1
+    If Abs(gNorm(2)) > Abs(gNorm(k)) Then k = 2
+    gU = (k + 1) Mod 3
+    gV = (k + 2) Mod 3
+    rc = ps.Select(FT_PROP, True, "PAF: Select existing skin LINEAR Plate property")
+    If rc <> FE_OK Then Exit Sub
+    If ps.Count <> 1 Then Exit Sub
+    pid = ps.First
+    If pr.Get(pid) <> FE_OK Then Exit Sub
+    If pr.Type <> FET_L_PLATE Then
+        MsgBox "Use a standard Linear Plate property (not Solid or laminate)."
+        Exit Sub
+    End If
+    txt = InputBox("Coplanarity tolerance (model units, m). Nodes are NOT moved.", "PAF", "0.000001")
+    If txt = "" Then Exit Sub
+    If Not IsNumeric(txt) Then Exit Sub
+    gTol = CDbl(txt)
+    If gTol <= 0# Then Exit Sub
+    If gTol > 0.00005 Then
+        MsgBox "Tolerance too large for this metre-unit workflow. Select the actual cut plane."
+        Exit Sub
+    End If
+
+    Dim counts As Object, dirs As Object, oldIDs As Object
+    Set counts = CreateObject("Scripting.Dictionary")
+    Set dirs = CreateObject("Scripting.Dictionary")
+    Set oldIDs = CreateObject("Scripting.Dictionary")
+    Dim skinCount As Long, parCount As Long, orient As Long
+    Dim good As Boolean
+    good = ScanPlates(pid, counts, dirs, oldIDs, skinCount, parCount, orient)
+    If Not good Then Exit Sub
+    LogMsg "Surface=" & CStr(sid) & " Property=" & CStr(pid) & " skin=" & CStr(skinCount)
+    If skinCount = 0 Then
+        MsgBox "No matching skin plates found. Use the cut-face surface (not the midsurface or outside face) and skin property."
+        Exit Sub
+    End If
+    If parCount > 0 Then
+        MsgBox "Parabolic skin plates detected. Convert ONLY skin plates to Linear first, then rerun. Solid elements must remain unchanged for now."
+        Exit Sub
+    End If
+
+    Dim nxt As Object, prv As Object, key As Variant, parts As Variant
+    Set nxt = CreateObject("Scripting.Dictionary")
+    Set prv = CreateObject("Scripting.Dictionary")
+    Dim a As Long, b As Long, tmp As Long
+    For Each key In counts.Keys
+        If CLng(counts.Item(key)) > 2 Then
+            MsgBox "Non-manifold / duplicate plate edge. Fix existing skin first."
+            Exit Sub
+        End If
+        If CLng(counts.Item(key)) = 2 And CLng(dirs.Item(key)) <> 0 Then
+            MsgBox "Overlapping or inconsistent skin edge. Fix skin first."
+            Exit Sub
+        End If
+        If CLng(counts.Item(key)) = 1 Then
+            parts = Split(CStr(key), ":")
+            a = CLng(parts(0))
+            b = CLng(parts(1))
+            If CLng(dirs.Item(key)) < 0 Then
+                tmp = a
+                a = b
+                b = tmp
+            End If
+            If nxt.Exists(CStr(a)) Or prv.Exists(CStr(b)) Then
+                MsgBox "Branched free boundary. Check coincident nodes, T-junctions or duplicate elements. No mesh created."
+                Exit Sub
+            End If
+            nxt.Add CStr(a), b
+            prv.Add CStr(b), a
+        End If
+    Next key
+    If nxt.Count = 0 Then
+        MsgBox "No free edges found."
+        Exit Sub
+    End If
+    For Each key In nxt.Keys
+        If Not prv.Exists(key) Then
+            MsgBox "Open free-edge chain. No mesh created."
+            Exit Sub
+        End If
+    Next key
+
+    Dim visited As Object, loops As Object, areas As Object, todo As Object
+    Set visited = CreateObject("Scripting.Dictionary")
+    Set loops = CreateObject("Scripting.Dictionary")
+    Set areas = CreateObject("Scripting.Dictionary")
+    Set todo = CreateObject("Scripting.Dictionary")
+    Dim ids() As Long, n As Long, start As Long, cur As Long, lp As Variant
+    Dim loopKey As String, area As Double, outerCount As Long, holeCount As Long
+    For Each key In nxt.Keys
+        If Not visited.Exists(key) Then
+            ReDim ids(0 To nxt.Count - 1)
+            n = 0
+            start = CLng(key)
+            cur = start
+            Do
+                If visited.Exists(CStr(cur)) Or n >= nxt.Count Then
+                    MsgBox "Invalid loop traversal. No mesh created."
+                    Exit Sub
+                End If
+                visited.Add CStr(cur), True
+                ids(n) = cur
+                n = n + 1
+                cur = CLng(nxt.Item(CStr(cur)))
+            Loop Until cur = start
+            If n < 3 Then
+                MsgBox "Degenerate free-edge loop."
+                Exit Sub
+            End If
+            ReDim Preserve ids(0 To n - 1)
+            lp = ids
+            area = SignedArea(lp)
+            If Abs(area) <= gTol * gTol Then
+                MsgBox "Near-zero area loop. Check the skin."
+                Exit Sub
+            End If
+            loopKey = CStr(loops.Count + 1)
+            loops.Add loopKey, lp
+            areas.Add loopKey, area
+            If area > 0# Then
+                outerCount = outerCount + 1
+            Else
+                holeCount = holeCount + 1
+            End If
+        End If
+    Next key
+    LogMsg "Free loops=" & CStr(loops.Count) & " outer=" & CStr(outerCount) & " internal=" & CStr(holeCount)
+
+    ' CAD hole guards: sample each true inner trim loop, keep a padded 2D box.
+    ' Conservative: cells overlapping those boxes are NOT filled in V1.
+    Dim cadHoles As Object
+    Set cadHoles = CreateObject("Scripting.Dictionary")
+    If Not ReadCadHoles(cadHoles) Then
+        MsgBox "Could not read the CAD trim loops. No mesh created."
+        Exit Sub
+    End If
+    Dim other As Variant, op As Variant, bb As Variant, hb As Variant
+    Dim skip As Boolean, j As Long, why As String
+    For Each key In loops.Keys
+        If CDbl(areas.Item(key)) < 0# Then
+            lp = loops.Item(key)
+            bb = LoopBounds(lp)
+            skip = False
+            why = ""
+            If Not InteriorOnSurface(lp, bb) Then
+                skip = True
+                why = "CAD outside / hole / no interior sample"
+            End If
+            If Not skip Then
+                For Each other In cadHoles.Keys
+                    hb = cadHoles.Item(other)
+                    If BoxesOverlap(bb, hb) Then
+                        skip = True
+                        why = "near real CAD hole"
+                        Exit For
+                    End If
+                Next other
+            End If
+            If Not skip Then
+                ' Avoid filling over an already meshed island inside a cell.
+                For Each other In loops.Keys
+                    If CDbl(areas.Item(other)) > 0# Then
+                        op = loops.Item(other)
+                        For j = LBound(op) To UBound(op)
+                            Dim q As Variant
+                            q = NodeXYZ(CLng(op(j)))
+                            If InPolygon(lp, CDbl(q(gU)), CDbl(q(gV))) Then
+                                skip = True
+                                why = "nested mesh island"
+                                Exit For
+                            End If
+                        Next j
+                    End If
+                    If skip Then Exit For
+                Next other
+            End If
+            If skip Then
+                LogMsg "SKIP loop=" & CStr(key) & " reason=" & why
+            Else
+                todo.Add CStr(key), lp
+                LogMsg "FILL candidate loop=" & CStr(key) & " nodes=" & CStr(UBound(lp)+1) & " projected area=" & CStr(Abs(CDbl(areas.Item(key))))
+            End If
+        End If
+    Next key
+    Dim beforeNodes As femap.Set
+    Set beforeNodes = gApp.feSet
+    rc = beforeNodes.AddAll(FT_NODE)
+    If rc <> FE_OK Or beforeNodes.Count = 0 Then
+        MsgBox "Could not snapshot existing nodes. No changes made."
+        Exit Sub
+    End If
+    Dim answer As Long, assocOK As Boolean
+    If todo.Count = 0 Then
+        answer = MsgBox("No safe closed cells to fill. See Messages." & Chr(13) & _
+            "Attach the " & CStr(skinCount) & " detected existing plates to Surface " & CStr(sid) & " anyway?" & Chr(13) & _
+            "No mesh will be created. Existing node associativity stays unchanged.", 4 + 32, "PAF V1.2")
+        If answer = 6 Then
+            assocOK = AttachPlates(sid, oldIDs, beforeNodes)
+            rc = gApp.feViewRegenerate(0)
+            If assocOK Then
+                MsgBox "Existing plate association verified. See Messages."
+            Else
+                MsgBox "Association NOT verified. See Messages; inspect or restore saved copy."
+            End If
+        End If
+        Exit Sub
+    End If
+    answer = MsgBox("Skin plates: " & CStr(skinCount) & Chr(13) & _
+        "Outer loops preserved: " & CStr(outerCount) & Chr(13) & _
+        "Internal cells to fill: " & CStr(todo.Count) & Chr(13) & _
+        "Internal cells skipped: " & CStr(holeCount-todo.Count) & Chr(13) & _
+        "CAD hole guard boxes: " & CStr(cadHoles.Count) & Chr(13) & _
+        "YES = fill cells and attach all detected plates to Surface " & CStr(sid) & Chr(13) & _
+        "NO = dry run only. Existing node associations are not reassigned." & Chr(13) & _
+        "Run on a saved copy. Check Messages before accepting.", 4 + 32, "PAF V1.2")
+    If answer <> 6 Then
+        LogMsg "Dry run completed. No changes."
+        Exit Sub
+    End If
+    Dim made As Long, fails As Long
+    For Each key In todo.Keys
+        lp = todo.Item(key)
+        rc = FillOne(lp, pid, orient)
+        LogMsg "Transition loop=" & CStr(key) & " rc=" & CStr(rc)
+        If rc = FE_OK Then
+            made = made + 1
+        Else
+            fails = fails + 1
+            LogMsg "STOP: mesher failed; prior cells may already exist."
+            Exit For
+        End If
+    Next key
+    ' Recount topology from the actual mesh, not merely API return status.
+    Set counts = CreateObject("Scripting.Dictionary")
+    Set dirs = CreateObject("Scripting.Dictionary")
+    Dim afterIDs As Object, afterCount As Long, afterPar As Long, afterOrient As Long
+    Set afterIDs = CreateObject("Scripting.Dictionary")
+    Set gXYZ = CreateObject("Scripting.Dictionary")
+    good = ScanPlates(pid, counts, dirs, afterIDs, afterCount, afterPar, afterOrient)
+    Dim badEdges As Long, badOther As Long, missingOld As Long
+    If good Then
+        For Each key In todo.Keys
+            lp = todo.Item(key)
+            For j = 0 To UBound(lp)
+                Dim ek As String
+                ek = EdgeKey(CLng(lp(j)), CLng(lp((j+1) Mod (UBound(lp)+1))))
+                If Not counts.Exists(ek) Then
+                    badEdges = badEdges + 1
+                ElseIf CLng(counts.Item(ek)) <> 2 Or CLng(dirs.Item(ek)) <> 0 Then
+                    badEdges = badEdges + 1
+                End If
+            Next j
+        Next key
+        For Each key In counts.Keys
+            If CLng(counts.Item(key)) > 2 Then badOther = badOther + 1
+        Next key
+        For Each key In oldIDs.Keys
+            If Not afterIDs.Exists(key) Then missingOld = missingOld + 1
+        Next key
+    Else
+        badEdges = -1
+    End If
+    rc = gApp.feViewRegenerate(0)
+    LogMsg "RESULT requested=" & CStr(todo.Count) & " meshed=" & CStr(made) & " failed=" & CStr(fails)
+    LogMsg "RESULT added plates=" & CStr(afterCount-skinCount) & " bad target edges=" & CStr(badEdges) & " nonmanifold=" & CStr(badOther) & " old missing=" & CStr(missingOld) & " parabolic=" & CStr(afterPar)
+    If good And badEdges = 0 And badOther = 0 And missingOld = 0 And afterPar = 0 And made = todo.Count And afterCount > skinCount Then
+        LogMsg "Topology check PASS for requested plate edges. Structural validation still required."
+        assocOK = AttachPlates(sid, afterIDs, beforeNodes)
+    Else
+        LogMsg "Topology check NOT PASSED. Association skipped. Inspect or restore saved copy before proceeding."
+    End If
+    rc = gApp.feViewRegenerate(0)
+    Dim assocText As String
+    assocText = "NOT VERIFIED / SKIPPED"
+    If assocOK Then assocText = "VERIFIED"
+    MsgBox "Transition success: " & CStr(made) & "/" & CStr(todo.Count) & Chr(13) & _
+        "New plates: " & CStr(afterCount-skinCount) & Chr(13) & _
+        "Unverified/bad target edges: " & CStr(badEdges) & Chr(13) & _
+        "Surface association: " & assocText & Chr(13) & _
+        "Check Messages, free edges, element normals and quality." & Chr(13) & _
+        "Solid midside nodes and shell offsets were NOT changed."
+    Exit Sub
+Failed:
+    MsgBox "PAF error " & CStr(Err.Number) & ": " & Err.Description & Chr(13) & _
+        "If creation had started, use saved model copy before retrying."
+End Sub
+
+
+' Associate the actual IDs found by ScanPlates, not every element with this property.
+' feMeshAttach(entityTYPE, entitySET, attachTYPE, attachID, doNodes)
+' False is deliberate: shared solid nodes retain their previous associations.
+Function AttachPlates(ByVal sid As Long, ByVal plateIDs As Object, ByVal beforeNodes As femap.Set) As Boolean
+    Dim es As femap.Set, ns As femap.Set, verifyE As femap.Set, verifyN As femap.Set
+    Dim el As femap.Elem
+    Set es = gApp.feSet
+    Set ns = gApp.feSet
+    Set verifyE = gApp.feSet
+    Set verifyN = gApp.feSet
+    Set el = gApp.feElem
+    Dim ky As Variant, eid As Long, nid As Long, i As Long, nc As Long, rc As Long
+    Dim p As Variant, d As Double, k As Long, missingE As Long, missingN As Long
+    If plateIDs.Count = 0 Then Exit Function
+    For Each ky In plateIDs.Keys
+        eid = CLng(ky)
+        If el.Get(eid) <> FE_OK Then Exit Function
+        Select Case el.topology
+            Case FTO_TRIA3
+                nc = 3
+            Case FTO_QUAD4
+                nc = 4
+            Case Else
+                LogMsg "ASSOC STOP: non-linear plate ID=" & CStr(eid)
+                Exit Function
+        End Select
+        rc = es.Add(eid)
+        If rc <> FE_OK Then Exit Function
+        For i = 0 To nc-1
+            nid = el.node(i)
+            If Not beforeNodes.IsAdded(nid) Then
+                If Not ns.IsAdded(nid) Then
+                    p = NodeXYZ(nid)
+                    d = 0#
+                    For k = 0 To 2
+                        d = d + (p(k)-gBase(k))*gNorm(k)
+                    Next k
+                    If Abs(d) > gTol Or gSurf.InsideXYZ(p) <> FE_OK Then
+                        LogMsg "ASSOC STOP: new node outside selected surface ID=" & CStr(nid)
+                        Exit Function
+                    End If
+                    rc = ns.Add(nid)
+                    If rc <> FE_OK Then Exit Function
+                End If
+            End If
+        Next i
+    Next ky
+    If es.Count <> plateIDs.Count Then Exit Function
+    LogMsg "ASSOC target surface=" & CStr(sid) & " plates=" & CStr(es.Count) & " new nodes=" & CStr(ns.Count)
+    rc = gApp.feMeshAttach(FT_ELEM, es.ID, FT_SURFACE, sid, False)
+    LogMsg "ASSOC element attach rc=" & CStr(rc)
+    If rc <> FE_OK Then Exit Function
+    If ns.Count > 0 Then
+        rc = gApp.feMeshAttach(FT_NODE, ns.ID, FT_SURFACE, sid, False)
+        LogMsg "ASSOC new node attach rc=" & CStr(rc)
+        If rc <> FE_OK Then Exit Function
+    End If
+    ' Query the geometry association through the same selection rule used by Femap.
+    rc = verifyE.AddRule(sid, FGD_ELEM_ATSURFACE)
+    If rc <> FE_OK Then
+        LogMsg "ASSOC element query rc=" & CStr(rc)
+        Exit Function
+    End If
+    For Each ky In plateIDs.Keys
+        If Not verifyE.IsAdded(CLng(ky)) Then
+            missingE = missingE + 1
+            If missingE <= 10 Then LogMsg "ASSOC missing plate=" & CStr(ky)
+        End If
+    Next ky
+    If ns.Count > 0 Then
+        rc = verifyN.AddRule(sid, FGD_NODE_ATSURFACE)
+        If rc <> FE_OK Then
+            LogMsg "ASSOC node query rc=" & CStr(rc)
+            Exit Function
+        End If
+        nid = ns.First
+        Do While nid > 0
+            If Not verifyN.IsAdded(nid) Then missingN = missingN + 1
+            nid = ns.Next
+        Loop
+    End If
+    LogMsg "ASSOC RESULT surface=" & CStr(sid) & " plates=" & CStr(es.Count-missingE) & "/" & CStr(es.Count) & " new nodes=" & CStr(ns.Count-missingN) & "/" & CStr(ns.Count)
+    If missingE = 0 And missingN = 0 Then
+        AttachPlates = True
+        LogMsg "ASSOC PASS. Pre-existing node associations not explicitly changed."
+        LogMsg "Check shared-node surface loads separately; full CAD coverage is not certified."
+    Else
+        LogMsg "ASSOC NOT PASSED. Inspect or restore saved model copy."
+    End If
+End Function
+
+Sub LogMsg(ByVal s As String)
+    Dim rc As Long
+    rc = gApp.feAppMessage(FCM_NORMAL, "PAF12: " & s)
+End Sub
+
+Function NodeXYZ(ByVal id As Long) As Variant
+    Dim p As Variant
+    If Not gXYZ.Exists(CStr(id)) Then
+        If gNode.Get(id) <> FE_OK Then Err.Raise 1001, "PAF", "Missing node " & CStr(id)
+        p = Array(gNode.x, gNode.y, gNode.z)
+        gXYZ.Add CStr(id), p
+    End If
+    NodeXYZ = gXYZ.Item(CStr(id))
+End Function
+
+Function EdgeKey(ByVal a As Long, ByVal b As Long) As String
+    If a < b Then
+        EdgeKey = CStr(a) & ":" & CStr(b)
+    Else
+        EdgeKey = CStr(b) & ":" & CStr(a)
+    End If
+End Function
+
+Sub AddEdge(ByVal counts As Object, ByVal dirs As Object, ByVal a As Long, ByVal b As Long)
+    Dim ky As String, sg As Long
+    If a = b Then Err.Raise 1002, "PAF", "Repeated corner node."
+    ky = EdgeKey(a,b)
+    sg = 1
+    If a > b Then sg = -1
+    If counts.Exists(ky) Then
+        counts.Item(ky) = CLng(counts.Item(ky)) + 1
+        dirs.Item(ky) = CLng(dirs.Item(ky)) + sg
+    Else
+        counts.Add ky, 1
+        dirs.Add ky, sg
+    End If
+End Sub
+
+Function SignedArea(ByVal ids As Variant) As Double
+    Dim i As Long, a As Variant, b As Variant, origin As Variant, s As Double
+    origin = NodeXYZ(CLng(ids(0)))
+    For i = 0 To UBound(ids)
+        a = NodeXYZ(CLng(ids(i)))
+        b = NodeXYZ(CLng(ids((i+1) Mod (UBound(ids)+1))))
+        s = s + (a(gU)-origin(gU))*(b(gV)-origin(gV)) - (b(gU)-origin(gU))*(a(gV)-origin(gV))
+    Next i
+    SignedArea = s/2#
+End Function
+
+Function ScanPlates(ByVal pid As Long, ByVal counts As Object, ByVal dirs As Object, ByVal found As Object, ByRef num As Long, ByRef npar As Long, ByRef orient As Long) As Boolean
+    Dim es As femap.Set, el As femap.Elem
+    Set es = gApp.feSet
+    Set el = gApp.feElem
+    Dim rc As Long, eid As Long, nc As Long, i As Long, j As Long, sg As Long
+    Dim nds() As Long, lp As Variant, p As Variant, c(0 To 2) As Double, v As Variant
+    Dim d As Double, planeOK As Boolean, isPar As Boolean, area As Double
+    rc = es.AddRule(pid, FGD_ELEM_BYPROP)
+    eid = es.First
+    Do While eid > 0
+        If el.Get(eid) <> FE_OK Then Exit Function
+        nc = 0
+        isPar = False
+        Select Case el.topology
+            Case FTO_TRIA3
+                nc = 3
+            Case FTO_QUAD4
+                nc = 4
+            Case FTO_TRIA6
+                nc = 3
+                isPar = True
+            Case FTO_QUAD8
+                nc = 4
+                isPar = True
+        End Select
+        If nc > 0 Then
+            ReDim nds(0 To nc-1)
+            For j = 0 To 2
+                c(j) = 0#
+            Next j
+            planeOK = True
+            For i = 0 To nc-1
+                nds(i) = el.node(i)
+                p = NodeXYZ(nds(i))
+                d = 0#
+                For j = 0 To 2
+                    d = d + (p(j)-gBase(j))*gNorm(j)
+                    c(j) = c(j) + p(j)/CDbl(nc)
+                Next j
+                If Abs(d) > gTol Then
+                    planeOK = False
+                    Exit For
+                End If
+            Next i
+            If planeOK Then
+                v = c
+                rc = gSurf.InsideXYZ(v)
+                If rc = FE_OK Then
+                    lp = nds
+                    area = SignedArea(lp)
+                    If Abs(area) <= gTol*gTol Then
+                        LogMsg "Degenerate plate=" & CStr(eid)
+                        Exit Function
+                    End If
+                    sg = 1
+                    If area < 0# Then sg = -1
+                    If orient = 0 Then orient = sg
+                    If sg <> orient Then
+                        LogMsg "Inconsistent shell normals at element=" & CStr(eid)
+                        MsgBox "Skin normals differ. Align existing plates first."
+                        Exit Function
+                    End If
+                    num = num+1
+                    If isPar Then npar = npar+1
+                    found.Add CStr(eid), True
+                    For i = 0 To nc-1
+                        j = (i+1) Mod nc
+                        If sg > 0 Then
+                            AddEdge counts, dirs, nds(i), nds(j)
+                        Else
+                            AddEdge counts, dirs, nds(j), nds(i)
+                        End If
+                    Next i
+                End If
+            End If
+        End If
+        eid = es.Next
+    Loop
+    ScanPlates = True
+End Function
+
+Function LoopBounds(ByVal ids As Variant) As Variant
+    Dim p As Variant, i As Long, x0 As Double, x1 As Double, y0 As Double, y1 As Double
+    p = NodeXYZ(CLng(ids(0)))
+    x0 = p(gU)
+    x1 = x0
+    y0 = p(gV)
+    y1 = y0
+    For i = 1 To UBound(ids)
+        p = NodeXYZ(CLng(ids(i)))
+        If p(gU) < x0 Then x0 = p(gU)
+        If p(gU) > x1 Then x1 = p(gU)
+        If p(gV) < y0 Then y0 = p(gV)
+        If p(gV) > y1 Then y1 = p(gV)
+    Next i
+    LoopBounds = Array(x0,y0,x1,y1)
+End Function
+
+Function BoxesOverlap(ByVal a As Variant, ByVal b As Variant) As Boolean
+    BoxesOverlap = (a(0) <= b(2) And a(2) >= b(0) And a(1) <= b(3) And a(3) >= b(1))
+End Function
+
+Function InPolygon(ByVal ids As Variant, ByVal x As Double, ByVal y As Double) As Boolean
+    Dim i As Long, j As Long, a As Variant, b As Variant, inside As Boolean, crossX As Double
+    j = UBound(ids)
+    For i = 0 To UBound(ids)
+        a = NodeXYZ(CLng(ids(i)))
+        b = NodeXYZ(CLng(ids(j)))
+        If (a(gV)>y) <> (b(gV)>y) Then
+            crossX = a(gU)+(y-a(gV))*(b(gU)-a(gU))/(b(gV)-a(gV))
+            If x < crossX Then inside = Not inside
+        End If
+        j = i
+    Next i
+    InPolygon = inside
+End Function
+
+Function InteriorOnSurface(ByVal ids As Variant, ByVal bb As Variant) As Boolean
+    Dim i As Long, j As Long, d As Long, ix As Long, iy As Long, samples As Long
+    Dim x As Double, y As Double, p(0 To 2) As Double, v As Variant
+    d = 3-gU-gV
+    ' Interior sampling + CAD trim guards, not exact CAD clipping.
+    For ix = 0 To 12
+        For iy = 0 To 12
+            x = bb(0)+(bb(2)-bb(0))*(ix+0.5)/13#
+            y = bb(1)+(bb(3)-bb(1))*(iy+0.5)/13#
+            If InPolygon(ids,x,y) Then
+                p(gU)=x
+                p(gV)=y
+                p(d)=gBase(d)-((x-gBase(gU))*gNorm(gU)+(y-gBase(gV))*gNorm(gV))/gNorm(d)
+                v=p
+                If gSurf.InsideXYZ(v) <> FE_OK Then Exit Function
+                samples = samples+1
+            End If
+        Next iy
+    Next ix
+    If samples = 0 Then Exit Function
+    InteriorOnSurface = True
+End Function
+
+Function ReadCadHoles(ByVal holes As Object) As Boolean
+    Dim nl As Long, nc As Long, ids As Variant, rc As Long
+    rc = gSurf.CurveLoops(0,nl,nc,ids)
+    If rc <> FE_OK Or nl < 1 Then Exit Function
+    If nl = 1 Then
+        ReadCadHoles = True
+        Exit Function
+    End If
+    Dim cv As femap.Curve
+    Set cv = gApp.feCurve
+    Dim i As Long, j As Long, loopNum As Long, cid As Long, samples As Long
+    Dim p As Variant, last As Variant, xmin As Double, ymin As Double, xmax As Double, ymax As Double
+    Dim padding As Double, stepLen As Double
+    loopNum = 1
+    For i = LBound(ids) To UBound(ids)
+        cid = CLng(ids(i))
+        If cid = 0 Then
+            If loopNum > 1 Then
+                If samples = 0 Then Exit Function
+                holes.Add CStr(loopNum), Array(xmin-padding-gTol,ymin-padding-gTol,xmax+padding+gTol,ymax+padding+gTol)
+            End If
+            loopNum=loopNum+1
+            samples=0
+            padding=0#
+        ElseIf loopNum > 1 Then
+            If cv.Get(Abs(cid)) <> FE_OK Then Exit Function
+            For j = 0 To 64
+                rc = cv.ParamToXYZ(CDbl(j)/64#,p)
+                If rc <> FE_OK Then Exit Function
+                If samples = 0 Then
+                    xmin=p(gU)
+                    xmax=xmin
+                    ymin=p(gV)
+                    ymax=ymin
+                End If
+                If p(gU)<xmin Then xmin=p(gU)
+                If p(gU)>xmax Then xmax=p(gU)
+                If p(gV)<ymin Then ymin=p(gV)
+                If p(gV)>ymax Then ymax=p(gV)
+                If j > 0 Then
+                    stepLen=Sqr((p(gU)-last(gU))^2+(p(gV)-last(gV))^2)
+                    If stepLen>padding Then padding=stepLen
+                End If
+                last=p
+                samples=samples+1
+            Next j
+        End If
+    Next i
+    If holes.Count <> nl-1 Then Exit Function
+    ReadCadHoles = True
+End Function
+
+Function FillOne(ByVal lp As Variant, ByVal pid As Long, ByVal orient As Long) As Long
+    Dim n As Long, i As Long, ids() As Long, edgeNum() As Long, bias() As Double, sz() As Double
+    Dim vi As Variant, vn As Variant, vb As Variant, vs As Variant
+    n = UBound(lp)+1
+    ReDim ids(0 To n-1)
+    ReDim edgeNum(0 To n-1)
+    ReDim bias(0 To n-1)
+    ReDim sz(0 To n-1)
+    For i = 0 To n-1
+        ' Boundary holes are CW in normalized projection; mesh CCW if original skin CCW.
+        If orient > 0 Then
+            ids(i)=CLng(lp(n-1-i))
+        Else
+            ids(i)=CLng(lp(i))
+        End If
+        edgeNum(i)=1
+        bias(i)=1#
+        sz(i)=0#
+    Next i
+    vi=ids
+    vn=edgeNum
+    vb=bias
+    vs=sz
+    ' Quad-dominant transition, existing nodes, one element per boundary edge.
+    ' No smoothing to avoid changes to existing boundary nodes.
+    FillOne=gApp.feMeshTransition(True,n,vi,vn,vb,vs,pid,1,5#,30,1,45#,True,0,0.001)
+End Function
