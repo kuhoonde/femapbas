@@ -1,5 +1,8 @@
-' FEMAP 2501 - Budget Partition v4.1 (API Basic prototype)
-' Units are model length units; 0.001 = 1 mm in a metre model.
+' FEMAP 2501 - Budget Partition v4.2 (API Basic prototype)
+' All dimensional planning settings are derived per body in model length units.
+' Only the original-body element budget is a numeric planning input (default 10000).
+' Coefficients below are dimensionless heuristics, not calibrated mesh constraints.
+' No change to FEMAP API calls; local sizing and actual meshing remain manual.
 ' No STEP file required. No deletion, healing, meshing, or automatic rollback.
 ' Preview first. Use a saved copy. Other bodies may have mesh; selected bodies must not.
 ' Association checks cannot detect detached/unassociated meshes or all shared geometry references.
@@ -16,10 +19,10 @@ Sub Main
     Dim App As femap.model, mode As String
     On Error GoTo Failed
     Set App = feFemap()
-    mode = InputBox("1 = Plan automatic partitions and sizes (read only)" & vbCrLf & _
-        "2 = Apply automatic partitions and report child sizes" & vbCrLf & _
+    mode = InputBox("1 = Auto plan / auto controls / sizes (read only)" & vbCrLf & _
+        "2 = Auto plan + apply cuts + report child sizes" & vbCrLf & _
         "3 = Audit mesh of one ORIGINAL part (select all children)" & vbCrLf & _
-        "4 = Local curve sizing / clear selected sizing", "Budget Partition v4.1", "1")
+        "4 = Local curve sizing / clear selected sizing", "Budget Partition v4.2", "1")
     Select Case Trim(mode)
         Case "1": Call BatchPlan(App, False)
         Case "2": Call BatchPlan(App, True)
@@ -35,7 +38,7 @@ End Sub
 Function Positive(ByVal prompt As String, ByVal initial As String) As Double
     Dim s As String
     Do
-        s = InputBox(prompt, "Budget Partition v4.1", initial)
+        s = InputBox(prompt, "Budget Partition v4.2", initial)
         If Len(Trim(s)) = 0 Then Exit Function
         If IsNumeric(s) Then
             If CDbl(s) > 0 Then
@@ -119,7 +122,7 @@ Function MaxD(ByVal a As Double, ByVal b As Double) As Double
 End Function
 
 Sub LogLine(App As femap.model, ByVal msg As String)
-    App.feAppMessage(0, "AP41: " & msg)
+    App.feAppMessage(0, "AP42: " & msg)
 End Sub
 
 Function PropsOf(App As femap.model, ByVal sid As Long, ByRef v As Double, ByRef a As Double) As Boolean
@@ -366,13 +369,52 @@ Sub ProtectCircleLoops(xyz() As Double, curved() As Boolean, ByVal nc As Long, _
     Next g
 End Sub
 
+' Compute automatic per-body planning parameters from the sampled boundary.
+' Short/curved edges are feature-complexity proxies, not actual wall thickness.
+' The same shape scaled by a constant gives scaled lengths and unchanged counts.
+Sub AutoControls(xyz() As Double, curved() As Boolean, ByVal nc As Long, _
+        ByVal nf As Long, ByVal h As Double, ByVal budget As Double, _
+        ByVal longest As Double, ByRef minSpan As Double, ByRef clearance As Double, _
+        ByRef maxCross As Long, ByRef featureLoad As Double, ByRef shortFrac As Double, _
+        ByRef curvedFrac As Double, ByRef minContrast As Double, ByRef minScore As Double)
+    Dim i As Long, j As Long, k As Long, nShort As Long, nCurved As Long
+    Dim d As Double, ln As Double, shortSum As Double, typicalShort As Double
+    For i=1 To nc
+        ln=0
+        For j=1 To NS
+            d=0
+            For k=0 To 2
+                d=d+(xyz(k,j,i)-xyz(k,j-1,i))^2
+            Next k
+            ln=ln+Sqr(d)
+        Next j
+        If ln<h Then
+            nShort=nShort+1: shortSum=shortSum+ln
+        End If
+        If curved(i) Then nCurved=nCurved+1
+    Next i
+    shortFrac=CDbl(nShort)/CDbl(nc)
+    curvedFrac=CDbl(nCurved)/CDbl(nc)
+    typicalShort=h
+    If nShort>0 Then typicalShort=shortSum/CDbl(nShort)
+    minSpan=MinD(0.85*h,0.12*longest)
+    clearance=MaxD(0.015*h,MinD(0.08*h,0.15*typicalShort))
+    maxCross=CLng(MaxD(8#,MinD(160#,0.08*CDbl(nc))))
+    ' The budget-normalized count weights small and curved features more heavily.
+    featureLoad=(CDbl(nf)+CDbl(nc)+CDbl(nCurved)+CDbl(nShort))/budget
+    ' Require stronger evidence of feature segregation when the topology is cheap.
+    minContrast=MaxD(0#,MinD(0.18,0.18*(1#-featureLoad/0.15)))
+    minScore=0.12+0.12*MaxD(0#,1#-MinD(1#,featureLoad/0.15))
+End Sub
+
 ' Evaluate a candidate plane using cached curve samples, not CAD booleans.
 ' The span/feature fractions are proxies, NOT estimates of child volume.
 ' Reject protected edge contact, end slivers and too many crossed edges.
 ' Penalize crossings of ordinary curved edges; prefer existing step alignment.
 Sub EvaluatePlane(xyz() As Double, curved() As Boolean, keep() As Boolean, _
         ByVal nc As Long, p As Variant, n As Variant, ByVal minSpan As Double, _
-        ByVal clearance As Double, ByVal maxCross As Long, ByVal source As String, _
+        ByVal clearance As Double, ByVal maxCross As Long, ByVal minContrast As Double, _
+        ByVal minScore As Double, ByVal source As String, _
         ByRef bestScore As Double, ByRef bestP As Variant, ByRef bestN As Variant, _
         ByRef bestSource As String, ByRef bestCross As Long, ByRef bestCurved As Long, _
         ByRef tried As Long, ByRef eligible As Long, ByRef blocked As Long, _
@@ -435,14 +477,14 @@ Sub EvaluatePlane(xyz() As Double, curved() As Boolean, keep() As Boolean, _
     End If
     contrast = Abs(wl / (wl + wr) - spanFraction)
     ' For moderately simple bodies, require some geometric segregation.
-    If nc < 200 And contrast < 0.1 Then
+    If contrast < minContrast Then
         badSpan = badSpan + 1
         Exit Sub
     End If
     score = bal * Sqr(featureBal) * (1# + contrast) * (1# + MinD(CDbl(touch), 12#)/24#)
-    score = score / (1# + CDbl(crosses)/12# + CDbl(curvedCross)/5#)
+    score = score / (1# + CDbl(crosses)/MaxD(4#,0.15*maxCross) + CDbl(curvedCross)/MaxD(2#,0.06*maxCross))
     ' Very expensive intersections and near-end cuts are undesirable.
-    If score < 0.12 Then
+    If score < minScore Then
         badCross = badCross + 1
         Exit Sub
     End If
@@ -456,7 +498,7 @@ End Sub
 ' Existing planar faces, offsets on either side, and interior global-axis planes.
 ' One best cut per parent; not a general all-hex decomposition algorithm.
 Function FindPlan(App As femap.model, ByVal sid As Long, ByVal h As Double, _
-        ByVal minSpan As Double, ByVal clearance As Double, ByVal maxCross As Long, ByVal minFaces As Long, _
+        ByVal budget As Double, _
         protectedIDs() As Long, ByVal np As Long, ByRef bestP As Variant, _
         ByRef bestN As Variant, ByRef bestSource As String, ByRef bestScore As Double) As Boolean
     Dim xyz() As Double, curved() As Boolean, curveIDs() As Long, keep() As Boolean
@@ -467,6 +509,9 @@ Function FindPlan(App As femap.model, ByVal sid As Long, ByVal h As Double, _
     Dim lo(0 To 2) As Double, hi(0 To 2) As Double
     Dim tried As Long, eligible As Long, blocked As Long, badSpan As Long, badCross As Long
     Dim bestCross As Long, bestCurved As Long, offIndex As Long
+    Dim longest As Double, minSpan As Double, clearance As Double, maxCross As Long
+    Dim featureLoad As Double, shortFrac As Double, curvedFrac As Double
+    Dim minContrast As Double, minScore As Double, geomTol As Double
     bestScore = 0: bestSource = ""
     If Not SampleBody(App, sid, xyz, curved, curveIDs, nc) Then Exit Function
     Set fs = App.feSet: Set edges = App.feSet
@@ -476,16 +521,37 @@ Function FindPlan(App As femap.model, ByVal sid As Long, ByVal h As Double, _
         lo(k) = 1E+99: hi(k) = -1E+99
     Next k
     For i = 1 To nc
-        chord = 0
         For k = 0 To 2
-            chord = chord + (xyz(k, NS, i) - xyz(k, 0, i))^2
             For j = 0 To NS
                 lo(k) = MinD(lo(k), xyz(k, j, i))
                 hi(k) = MaxD(hi(k), xyz(k, j, i))
             Next j
         Next k
+    Next i
+    For k=0 To 2
+        longest=MaxD(longest,hi(k)-lo(k))
+    Next k
+    If longest<=0 Then
+        Call LogLine(App,"KEEP: degenerate sampled bounding box.")
+        Exit Function
+    End If
+    Call AutoControls(xyz,curved,nc,fs.Count,h,budget,longest,minSpan,clearance, _
+        maxCross,featureLoad,shortFrac,curvedFrac,minContrast,minScore)
+    geomTol=MaxD(longest*0.0000001,h*0.00001)
+    Call LogLine(App,"AUTO body=" & CStr(sid) & " bbox=" & CStr(hi(0)-lo(0)) & "," & _
+        CStr(hi(1)-lo(1)) & "," & CStr(hi(2)-lo(2)) & " h=" & CStr(h))
+    Call LogLine(App,"AUTO minSpan=" & CStr(minSpan) & " clearance=" & CStr(clearance) & _
+        " maxCross=" & CStr(maxCross) & " featureLoad=" & Format(featureLoad,"0.0000") & _
+        " shortFrac=" & Format(shortFrac,"0.000") & " curvedFrac=" & Format(curvedFrac,"0.000"))
+    Call LogLine(App,"AUTO minContrast=" & Format(minContrast,"0.0000") & _
+        " minScore=" & Format(minScore,"0.0000") & " (dimensionless heuristic)")
+    For i = 1 To nc
+        chord=0
+        For k=0 To 2
+            chord=chord+(xyz(k,NS,i)-xyz(k,0,i))^2
+        Next k
         ' Closed curved edge = possible full-circle bolt rim, not a proven hole.
-        If curved(i) And Sqr(chord) <= minSpan * 0.00001 Then
+        If curved(i) And Sqr(chord) <= geomTol Then
             keep(i) = True: ncirc = ncirc + 1
         End If
         For q = 1 To np
@@ -495,12 +561,14 @@ Function FindPlan(App As femap.model, ByVal sid As Long, ByVal h As Double, _
             End If
         Next q
     Next i
-    Call ProtectCircleLoops(xyz,curved,nc,minSpan*0.00001,keep,nLoops,nLoopEdges)
+    Call ProtectCircleLoops(xyz,curved,nc,geomTol,keep,nLoops,nLoopEdges)
     Call LogLine(App, "solid=" & CStr(sid) & " faces=" & CStr(fs.Count) & " curves=" & CStr(nc) & _
         " closedCurved=" & CStr(ncirc) & " circleLoops=" & CStr(nLoops) & " loopEdges=" & CStr(nLoopEdges) & _
         " manualProtected=" & CStr(nmanual) & " h=" & CStr(h))
-    If fs.Count < minFaces Or nc < 40 Then
-        Call LogLine(App, "KEEP: simple body by topology heuristic; no automatic cut.")
+    ' No fixed minimum face count. Low topology burden, or nearly straight/long
+    ' features at moderate burden, are not a reason to introduce a new interface.
+    If featureLoad<0.025 Or (featureLoad<0.10 And shortFrac<0.15 And curvedFrac<0.10) Then
+        Call LogLine(App,"KEEP: low feature burden for this budget; prefer unsplit first mesh.")
         Exit Function
     End If
     For k = 0 To 2
@@ -508,7 +576,7 @@ Function FindPlan(App As femap.model, ByVal sid As Long, ByVal h As Double, _
             p = seed: n = seed
             p(k) = lo(k) + (hi(k) - lo(k)) * CDbl(j)/10#
             n(k) = 1#
-            Call EvaluatePlane(xyz, curved, keep, nc, p, n, minSpan, clearance, maxCross, _
+            Call EvaluatePlane(xyz, curved, keep, nc, p, n, minSpan, clearance, maxCross, minContrast, minScore, _
                 "axis=" & CStr(k+1) & " fraction=" & CStr(CDbl(j)/10#), bestScore, bestP, bestN, bestSource, _
                 bestCross, bestCurved, tried, eligible, blocked, badSpan, badCross)
         Next j
@@ -538,7 +606,7 @@ Function FindPlan(App As femap.model, ByVal sid As Long, ByVal h As Double, _
                                 For k = 0 To 2
                                     p(k) = baseP(k) + off*n(k)
                                 Next k
-                                Call EvaluatePlane(xyz, curved, keep, nc, p, n, minSpan, clearance, maxCross, _
+                                Call EvaluatePlane(xyz, curved, keep, nc, p, n, minSpan, clearance, maxCross, minContrast, minScore, _
                                     "face=" & CStr(fid) & " offset=" & CStr(off), bestScore, bestP, bestN, bestSource, _
                                     bestCross, bestCurved, tried, eligible, blocked, badSpan, badCross)
                             Next offIndex
@@ -637,7 +705,7 @@ End Sub
 Sub BatchPlan(App As femap.model, ByVal doCut As Boolean)
     Dim selected As femap.Set, protectedSet As femap.Set, cs As femap.Set
     Dim ids() As Long, pid() As Long, nSel As Long, np As Long, i As Long, q As Long, k As Long, id As Long
-    Dim budget As Double, minSpan As Double, clearance As Double, maxCross As Double, h As Double, minFaces As Double
+    Dim budget As Double, h As Double
     Dim vols() As Double, areas() As Double, planned() As Boolean, scores() As Double
     Dim pp() As Variant, pn() As Variant, sources() As String
     Dim point As Variant, normal As Variant, source As String, score As Double
@@ -650,14 +718,6 @@ Sub BatchPlan(App As femap.model, ByVal doCut As Boolean)
     End If
     budget = Positive("Target elements per ORIGINAL selected solid, including children", "10000")
     If budget < 100 Or budget <> Fix(budget) Then Exit Sub
-    minSpan = Positive("Minimum projected span on EACH side (model units; m: 0.0025=2.5mm)","0.0025")
-    If minSpan <= 0 Then Exit Sub
-    clearance = Positive("Clearance from protected curves (model units; m: 0.0002=0.2mm)","0.0002")
-    If clearance <= 0 Then Exit Sub
-    maxCross = Positive("Maximum crossed curves per plane (ordinary curved edges are penalized)","80")
-    If maxCross < 1 Or maxCross > 10000 Or maxCross <> Fix(maxCross) Then Exit Sub
-    minFaces = Positive("Minimum faces for automatic cutting (150 = conservative; 20 = permissive)","150")
-    If minFaces < 6 Or minFaces > 100000 Or minFaces <> Fix(minFaces) Then Exit Sub
     Set selected = App.feSet: stage = "Select original bodies"
     If selected.Select(FT_SOLID, True, "Select ORIGINAL solids to plan (e.g. all four)") <> FE_OK Then Exit Sub
     nSel = selected.Count
@@ -724,7 +784,7 @@ Sub BatchPlan(App As femap.model, ByVal doCut As Boolean)
         h = SizeForBudget(vols(i),areas(i),CurveCount(App,ids(i)),0.85*budget)
         Call ReportSizes(App,ids(i),ids(i),0,budget)
         If h > 0 Then
-            planned(i) = FindPlan(App,ids(i),h,minSpan,clearance,CLng(maxCross),CLng(minFaces),pid,np,point,normal,source,score)
+            planned(i) = FindPlan(App,ids(i),h,budget,pid,np,point,normal,source,score)
             If planned(i) Then
                 pp(i) = point: pn(i) = normal: sources(i) = source: scores(i) = score
                 nPlans = nPlans+1
@@ -733,10 +793,10 @@ Sub BatchPlan(App As femap.model, ByVal doCut As Boolean)
     Next i
     If Not doCut Or nPlans = 0 Then
         MsgBox "Scan complete. Candidate bodies: " & CStr(nPlans) & "/" & CStr(nSel) & vbCrLf & _
-            "See AP41 PLAN and SIZE in Messages. No geometry changed."
+            "See AP42 PLAN and SIZE in Messages. No geometry changed."
         Exit Sub
     End If
-    If MsgBox("Apply " & CStr(nPlans) & " planned cuts? One per original body. See AP41 PLAN in Messages." & vbCrLf & _
+    If MsgBox("Apply " & CStr(nPlans) & " planned cuts? One per original body. See AP42 PLAN in Messages." & vbCrLf & _
         "No rollback. Continue only on saved copy.",vbYesNo Or vbExclamation Or vbDefaultButton2) <> vbYes Then Exit Sub
     For i = 1 To nSel
         If planned(i) Then
@@ -754,7 +814,7 @@ Sub BatchPlan(App As femap.model, ByVal doCut As Boolean)
         End If
     Next i
     MsgBox "Cuts performed: " & CStr(nCuts) & vbCrLf & _
-        "See AP41 GROUP/SIZE for original part budgets and trial h." & vbCrLf & _
+        "See AP42 GROUP/SIZE for original part budgets and trial h." & vbCrLf & _
         "No mesh generated. Inspect geometry, bolt rims and matching interfaces."
 End Sub
 
@@ -763,7 +823,7 @@ Sub AuditPart(App As femap.model)
     Dim budget As Double, h As Double, scale As Double, nextH As Double
     budget = Positive("Target elements for ONE ORIGINAL part, including all children","10000")
     If budget <= 0 Then Exit Sub
-    h = Positive("Actual trial target size used for this group (model units)","0.0035")
+    h = Positive("Actual trial target size used for this group (model units)","")
     If h <= 0 Then Exit Sub
     Set s = App.feSet: Set elems = App.feSet
     If s.Select(FT_SOLID,True,"Select all bodies belonging to ONE original part") <> FE_OK Then Exit Sub
@@ -809,7 +869,7 @@ Sub LocalSize(App As femap.model)
             If v < 1 Or v > 1000 Or v <> Fix(v) Then Exit Sub
             n = CLng(v)
         Case "2"
-            v = Positive("Local spacing in model units (m)", "0.002")
+            v = Positive("Local spacing in current model length units", "")
             If v <= 0 Then Exit Sub
         Case "3"
             n = -1
