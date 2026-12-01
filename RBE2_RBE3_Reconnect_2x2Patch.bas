@@ -1,6 +1,10 @@
+' rbe2가 그대로있고, 솔리드나 메쉬가 있지만 달라서 연결이 끊어진경우 재연결. 반경은 mks 단위의 경우 m, mm쓰면 mm로 입력해야함.
+' 단일 rbe 또는 다중 rbe선택가능
 Option Explicit
 
-' Rebuild selected RBE2/RBE3 spider lists using a user-entered 3D radius.
+' BATCH: rebuild multiple selected RBE2/RBE3 spiders using one shared 3D radius.
+' Select all target RBEs once, then select their common attachment region once.
+' Snapshot target IDs before any subsequent selection dialog.
 ' Candidates: unique positive node IDs from selected solid CAD or mesh faces.
 ' All nodes inside the radius are used; no quad topology/count requirement.
 ' No fallback outside the radius. Conflicting RBE ownership skips the spider.
@@ -8,8 +12,6 @@ Option Explicit
 ' One radius (model length units) applies independently to each selected RBE.
 ' Standard RBE3 only (no UM DOFs; uniform independent-node weights/DOFs).
 ' No node creation/deletion. Preview before writes; readback after writes.
-' rbe2가 그대로있고, 솔리드나 메쉬가 있지만 달라서 연결이 끊어진경우 재연결. 반경은 mks 단위의 경우 m, mm쓰면 mm로 입력해야함.
-
 Sub Main
     Dim App As femap.model
     Set App = GetObject(, "femap.model")
@@ -30,6 +32,8 @@ Sub Main
 
     Dim rc As Long, eid As Long, nid As Long, ne As Long, nt As Long
     Dim i As Long, j As Long, k As Long, p As Long, m As Long, center As Long
+    Dim selectedIDs() As Long, selectedCount As Long, targetCount As Long
+    Dim targetIndex As Long, ignoredCount As Long
     Dim oldN As Long, newN As Long, planCount As Long
     Dim skipped As Long, written As Long, planned As Long
     Dim d2 As Double, radius As Double, radius2 As Double
@@ -60,8 +64,38 @@ Sub Main
     Set faceSeen = CreateObject("Scripting.Dictionary")
     On Error GoTo Failed
 
-    If es.Select(FT_ELEM, True, "Select RBE2/RBE3 spiders to rebuild") <> FE_OK Then Exit Sub
-    If es.Count = 0 Then Exit Sub
+    If es.Select(FT_ELEM, True, "BATCH: Select ALL RBE2/RBE3 elements together") <> FE_OK Then Exit Sub
+    selectedCount = es.Count
+    If selectedCount = 0 Then Exit Sub
+
+    ' Capture the selection before opening the face selection dialog.
+    ' Ignore solid/shell/etc. elements accidentally included by box selection.
+    ReDim selectedIDs(0 To selectedCount - 1)
+    rc = es.Reset
+    eid = es.Next
+    Do While eid > 0
+        If chk.Get(eid) <> FE_OK Then
+            MsgBox "Cannot read selected element " & CStr(eid) & ". No changes made.", vbExclamation
+            Exit Sub
+        End If
+        If chk.Type = 29 And chk.topology = 13 Then
+            selectedIDs(targetCount) = eid
+            targetCount = targetCount + 1
+        Else
+            ignoredCount = ignoredCount + 1
+        End If
+        eid = es.Next
+    Loop
+    If targetCount = 0 Then
+        MsgBox "No standard RBE2/RBE3 elements selected.", vbExclamation
+        Exit Sub
+    End If
+    rc = App.feAppMessage(FCM_NORMAL, "BATCH: " & CStr(targetCount) & " RBE targets selected; " & CStr(ignoredCount) & " other elements ignored.")
+    If MsgBox("RBE2/RBE3 selected: " & CStr(targetCount) & vbCrLf & _
+        "Other elements ignored: " & CStr(ignoredCount) & vbCrLf & vbCrLf & _
+        "Choose ONE common attachment region for ALL selected RBEs." & vbCrLf & _
+        "Each RBE uses its own center and the same search radius." & vbCrLf & _
+        "Continue?", vbOKCancel Or vbQuestion, "Batch RBE rebuild") <> vbOK Then Exit Sub
     selectMode = MsgBox("Choose NEW attachment face selection mode:" & vbCrLf & vbCrLf & _
         "Yes = CAD Surface (geometry + mesh)" & vbCrLf & _
         "No = Mesh Element Face (mesh only / DAT)" & vbCrLf & _
@@ -88,7 +122,7 @@ Sub Main
         origElems = emptyIDs
         origFaces = emptyFaces
         nf = 0
-        rc = App.feGetElementFaces("Select NEW exterior solid mesh attachment faces ONLY", _
+        rc = App.feGetElementFaces("BATCH: Select common exterior solid mesh faces for ALL RBEs", _
             0, origElems, origFaces, nf, faceElems, faceIds)
         If rc <> FE_OK Then Exit Sub
         If nf < 1 Then Exit Sub
@@ -110,7 +144,7 @@ Sub Main
         sid = 0
         rc = App.feAppMessage(FCM_NORMAL, "Mesh mode: reading selected element faces...")
     Else
-        If ss.Select(FT_SURFACE, True, "Select NEW solid bolt attachment surfaces ONLY") <> FE_OK Then Exit Sub
+        If ss.Select(FT_SURFACE, True, "BATCH: Select common solid attachment surface(s) for ALL RBEs") <> FE_OK Then Exit Sub
         If ss.Count = 0 Then Exit Sub
         rc = ss.Reset
         sid = ss.Next
@@ -243,7 +277,7 @@ Sub Main
     Loop
     rc = App.feAppMessage(FCM_NORMAL, "Rigid index ready: " & CStr(readRigids) & " elements.")
 
-    ne = es.Count
+    ne = targetCount
     ReDim planEid(0 To ne - 1)
     ReDim planCenter(0 To ne - 1)
     ReDim planType(0 To ne - 1)
@@ -256,11 +290,11 @@ Sub Main
     rc = App.feAppMessage(FCM_NORMAL, "--- RADIUS REBUILD PREVIEW (no model changes) ---")
     rc = App.feAppMessage(FCM_NORMAL, "3D radius: " & CStr(radius) & " model units; no fallback outside radius.")
 
-    rc = es.Reset
-    eid = es.Next
-    Do While eid > 0
+    For targetIndex = 0 To targetCount - 1
+        eid = selectedIDs(targetIndex)
         reason = ""
-        rc = App.feAppMessage(FCM_NORMAL, "Finding face nodes within radius for RBE " & CStr(eid) & "...")
+        rc = App.feAppMessage(FCM_NORMAL, "BATCH " & CStr(targetIndex + 1) & "/" & CStr(targetCount) & _
+            ": finding face nodes within radius for RBE " & CStr(eid) & "...")
         newN = 0
         removedConnected = 0
         maxD2 = 0#
@@ -398,14 +432,16 @@ SkipElem:
         skipped = skipped + 1
         rc = App.feAppMessage(FCM_NORMAL, "SKIP " & CStr(eid) & ": " & reason)
 NextElem:
-        eid = es.Next
-    Loop
+    Next targetIndex
 
     If planCount = 0 Then
         MsgBox "No spiders can be rebuilt. See FEMAP Messages for reasons.", vbInformation
         Exit Sub
     End If
-    If MsgBox("3D radius rebuild: " & CStr(radius) & " model units." & vbCrLf & "RBE2/RBE3 to update: " & CStr(planCount) & vbCrLf & _
+    If MsgBox("BATCH radius rebuild: " & CStr(radius) & " model units." & vbCrLf & _
+        "RBE2/RBE3 selected: " & CStr(targetCount) & vbCrLf & _
+        "Common candidate nodes: " & CStr(nt) & vbCrLf & _
+        "RBE2/RBE3 to update: " & CStr(planCount) & vbCrLf & _
         "New spider entries: " & CStr(planned) & vbCrLf & "Skipped: " & CStr(skipped) & vbCrLf & _
         "Old entries being removed: " & CStr(warnCount) & vbCrLf & vbCrLf & _
         "ALL old spider ends of each listed RBE will be replaced. Other-side connections may be lost." & vbCrLf & _
@@ -472,7 +508,8 @@ NextElem:
         rc = App.feAppMessage(FCM_NORMAL, "UPDATED " & CStr(eid) & " with " & CStr(newN) & " nodes")
     Next m
     rc = App.feViewRegenerate(0)
-    MsgBox CStr(written) & " spiders updated. " & CStr(skipped) & " skipped." & vbCrLf & _
+    MsgBox "Batch completed: " & CStr(written) & " / " & CStr(targetCount) & " spiders updated." & vbCrLf & _
+        CStr(skipped) & " skipped. " & CStr(ignoredCount) & " non-RBE elements ignored." & vbCrLf & _
         "Old floating nodes were not deleted. Inspect connections and run MPC/model checks.", vbInformation
     Exit Sub
 
