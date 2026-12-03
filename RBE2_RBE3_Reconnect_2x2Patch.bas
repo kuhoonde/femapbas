@@ -3,9 +3,13 @@
 Option Explicit
 
 ' BATCH: rebuild multiple selected RBE2/RBE3 spiders using one shared 3D radius.
-' Select all target RBEs once, then select their common attachment region once.
+' Select all target RBEs, then their common attachment region(s).
 ' Snapshot target IDs before any subsequent selection dialog.
-' Candidates: unique positive node IDs from selected solid CAD or mesh faces.
+' Candidates: unique positive node IDs from selected solid faces or plate elements.
+' Six modes: solid, plate or mixed; CAD or mesh-only.
+' Plate support: standard linear/parabolic Plate (types 17/18), Tri/Quad only.
+' Mixed mode intentionally pools the selected solid and plate nodes.
+' Keep original BAS as backup. This revision requires FEMAP runtime testing.
 ' All nodes inside the radius are used; no quad topology/count requirement.
 ' No fallback outside the radius. Conflicting RBE ownership skips the spider.
 ' ALL old spider ends are replaced; center and element ID stay unchanged.
@@ -57,7 +61,13 @@ Sub Main
     Dim ownerId As Long, nRigid As Long, readRigids As Long, key As String
     Dim faceTotal As Long, pointCount As Long
     Dim faceSeen As Object, conflict As Boolean
-    Dim selectMode As Long, meshMode As Boolean
+    Dim selectMode As Long, modeText As String
+    Dim cadMode As Boolean, wantSolid As Boolean, wantPlate As Boolean
+    Dim plateElems As femap.Set, plateNodes As femap.Set, plateSeen As Object
+    Dim plateCount As Long, surfaceAccepted As Long, plateID As Long
+    Set plateElems = App.feSet
+    Set plateNodes = App.feSet
+    Set plateSeen = CreateObject("Scripting.Dictionary")
     Dim emptyIDs(0 To 0) As Long, emptyFaces(0 To 0) As Long
     Dim origElems As Variant, origFaces As Variant
     Dim seenMeshFaces As Object, uniqueFaceCount As Long
@@ -93,20 +103,40 @@ Sub Main
     rc = App.feAppMessage(FCM_NORMAL, "BATCH: " & CStr(targetCount) & " RBE targets selected; " & CStr(ignoredCount) & " other elements ignored.")
     If MsgBox("RBE2/RBE3 selected: " & CStr(targetCount) & vbCrLf & _
         "Other elements ignored: " & CStr(ignoredCount) & vbCrLf & vbCrLf & _
-        "Choose ONE common attachment region for ALL selected RBEs." & vbCrLf & _
+        "Choose common attachment region(s) for ALL selected RBEs." & vbCrLf & _
         "Each RBE uses its own center and the same search radius." & vbCrLf & _
         "Continue?", vbOKCancel Or vbQuestion, "Batch RBE rebuild") <> vbOK Then Exit Sub
-    selectMode = MsgBox("Choose NEW attachment face selection mode:" & vbCrLf & vbCrLf & _
-        "Yes = CAD Surface (geometry + mesh)" & vbCrLf & _
-        "No = Mesh Element Face (mesh only / DAT)" & vbCrLf & _
-        "Cancel = Exit", vbYesNoCancel Or vbQuestion, "Attachment face selection")
-    If selectMode = vbCancel Then Exit Sub
-    meshMode = (selectMode = vbNo)
+    Do
+        modeText = InputBox("Choose attachment mode:" & vbCrLf & _
+            "1 = Solid CAD surface (original)" & vbCrLf & _
+            "2 = Solid mesh faces (original / DAT)" & vbCrLf & _
+            "3 = Plate CAD surface" & vbCrLf & _
+            "4 = Plate mesh elements (DAT)" & vbCrLf & _
+            "5 = Mixed Solid + Plate CAD surfaces" & vbCrLf & _
+            "6 = Mixed Solid faces + Plate elements (DAT)", _
+            "RBE attachment mode", "1")
+        modeText = Trim$(modeText)
+        If Len(modeText) = 0 Then Exit Sub
+        Select Case modeText
+            Case "1", "2", "3", "4", "5", "6"
+                selectMode = CLng(modeText)
+                Exit Do
+        End Select
+        MsgBox "Enter a mode from 1 to 6.", vbExclamation
+    Loop
+    cadMode = (selectMode = 1 Or selectMode = 3 Or selectMode = 5)
+    wantSolid = (selectMode = 1 Or selectMode = 2 Or selectMode = 5 Or selectMode = 6)
+    wantPlate = (selectMode = 3 Or selectMode = 4 Or selectMode = 5 Or selectMode = 6)
+    If wantSolid And wantPlate Then
+        If MsgBox("Mixed mode pools BOTH solid-face and plate-element nodes." & vbCrLf & _
+            "Only choose the intended attachment parts; nearby layers may also be within the radius." & vbCrLf & _
+            "Continue?", vbYesNo Or vbQuestion Or vbDefaultButton2) <> vbYes Then Exit Sub
+    End If
 
     Do
         radiusText = InputBox("Enter the 3D search radius from each RBE center node." & vbCrLf & _
             "Use model length units (e.g. 5 for 5 mm in a mm model)." & vbCrLf & _
-            "Only nodes on the selected faces are eligible.", "RBE search radius", "5")
+            "Only nodes on the selected attachment region(s) are eligible.", "RBE search radius", "5")
         If Len(Trim$(radiusText)) = 0 Then Exit Sub
         If IsNumeric(radiusText) Then
             radius = CDbl(radiusText)
@@ -116,112 +146,114 @@ Sub Main
     Loop
     radius2 = radius * radius
 
-    rc = App.feAppMessage(FCM_NORMAL, "--- RADIUS REBUILD: collecting selected solid faces ---")
-    If meshMode Then
-        ' Zero initial faces; typed dummy arrays for the COM Variant arguments.
-        origElems = emptyIDs
-        origFaces = emptyFaces
-        nf = 0
-        rc = App.feGetElementFaces("BATCH: Select common exterior solid mesh faces for ALL RBEs", _
-            0, origElems, origFaces, nf, faceElems, faceIds)
-        If rc <> FE_OK Then Exit Sub
-        If nf < 1 Then Exit Sub
-
-        ' Deduplicate selected element/face pairs.
-        Set seenMeshFaces = CreateObject("Scripting.Dictionary")
-        uniqueFaceCount = 0
-        For f = 0 To nf - 1
-            key = CStr(faceElems(f)) & "/" & CStr(faceIds(f))
-            If Not seenMeshFaces.Exists(key) Then
-                seenMeshFaces.Add key, True
-                faceElems(uniqueFaceCount) = faceElems(f)
-                faceIds(uniqueFaceCount) = faceIds(f)
-                uniqueFaceCount = uniqueFaceCount + 1
-            End If
-        Next f
-        nf = uniqueFaceCount
-        ' Region 0 is reserved for explicitly picked mesh faces.
-        sid = 0
-        rc = App.feAppMessage(FCM_NORMAL, "Mesh mode: reading selected element faces...")
-    Else
-        If ss.Select(FT_SURFACE, True, "BATCH: Select common solid attachment surface(s) for ALL RBEs") <> FE_OK Then Exit Sub
+    rc = App.feAppMessage(FCM_NORMAL, "--- RADIUS REBUILD: collecting attachment nodes ---")
+    If cadMode Then
+        If ss.Select(FT_SURFACE, True, "BATCH: Select common attachment CAD surfaces") <> FE_OK Then Exit Sub
         If ss.Count = 0 Then Exit Sub
         rc = ss.Reset
         sid = ss.Next
-        If sid <= 0 Then Exit Sub
-    End If
-
-    Do
-        If Not meshMode Then
-            rc = App.feAppMessage(FCM_NORMAL, "Reading Surface " & CStr(sid) & " solid element faces...")
+        Do While sid > 0
             If sf.Get(sid) <> FE_OK Then
                 MsgBox "Cannot read selected surface " & CStr(sid), vbExclamation
                 Exit Sub
             End If
-            ' Only actual solid element faces; exclude shell faces and orphan nodes.
             nf = 0
-            rc = sf.ElementFaces(False, True, False, nf, faceElems, faceIds)
-            If rc <> FE_OK Or nf = 0 Then
-                MsgBox "No solid element faces on Surface " & CStr(sid) & ". Check mesh/geometry association.", vbExclamation
+            rc = sf.ElementFaces(wantPlate, wantSolid, False, nf, faceElems, faceIds)
+            If rc <> FE_OK Or nf < 1 Then
+                MsgBox "No requested element faces on Surface " & CStr(sid) & _
+                    ". Check attachment mode and mesh/geometry association.", vbExclamation
                 Exit Sub
             End If
-        End If
-        rc = App.feAppMessage(FCM_NORMAL, "  " & CStr(nf) & " solid faces; extracting face nodes...")
-        For f = 0 To nf - 1
-            pointCount = 0
-            faceSeen.RemoveAll
-            If chk.Get(CLng(faceElems(f))) <> FE_OK Then
-                MsgBox "Cannot read solid element " & CStr(faceElems(f)), vbExclamation
-                Exit Sub
-            End If
-            If meshMode Then
-                ' Match the original solid-only scope; never accept shell faces.
-                If chk.Type <> FET_L_SOLID And chk.Type <> FET_P_SOLID Then
-                    MsgBox "Element " & CStr(faceElems(f)) & " is not a standard solid element." & vbCrLf & _
-                        "Select solid mesh faces only. No changes made.", vbExclamation
+            surfaceAccepted = 0
+            For f = 0 To nf - 1
+                If chk.Get(CLng(faceElems(f))) <> FE_OK Then
+                    MsgBox "Cannot read element " & CStr(faceElems(f)), vbExclamation
                     Exit Sub
                 End If
-            End If
-            rc = chk.GetFaceNodes(CLng(faceIds(f)), fn)
-            If rc <> FE_OK Then
-                MsgBox "Cannot read solid face nodes for element " & CStr(faceElems(f)), vbExclamation
-                Exit Sub
-            End If
-            ' GetFaceNodes may contain zero slots or repeated node IDs.
-            ' No fixed node-count restriction: only valid positive unique IDs.
-            For q = LBound(fn) To UBound(fn)
-                nid = CLng(fn(q))
-                If nid > 0 Then
-                    key = CStr(nid)
-                    If Not faceSeen.Exists(key) Then
-                        faceSeen.Add key, True
-                        rc = ns.Add(nid)
-                        pointCount = pointCount + 1
-                    End If
+                If wantSolid And (chk.Type = FET_L_SOLID Or chk.Type = FET_P_SOLID) Then
+                    If Not AddSolidFace(chk, CLng(faceIds(f)), ns, faceSeen) Then Exit Sub
+                    faceTotal = faceTotal + 1
+                    surfaceAccepted = surfaceAccepted + 1
+                ElseIf wantPlate And IsStandardPlate(chk) Then
+                    If Not AddPlate(chk, CLng(faceElems(f)), ns, plateNodes, plateSeen, plateCount) Then Exit Sub
+                    surfaceAccepted = surfaceAccepted + 1
+                ElseIf wantPlate And (chk.Type = FET_L_PLATE Or chk.Type = FET_P_PLATE) Then
+                    MsgBox "Unsupported plate topology on element " & CStr(faceElems(f)), vbExclamation
+                    Exit Sub
                 End If
-            Next q
-            If pointCount < 3 Then
-                MsgBox "Invalid solid face: element " & CStr(faceElems(f)) & _
-                    ", face " & CStr(faceIds(f)) & ", unique nodes " & CStr(pointCount) & _
-                    ". No changes made.", vbExclamation
+            Next f
+            If surfaceAccepted = 0 Then
+                MsgBox "No supported attachment elements on surface " & CStr(sid), vbExclamation
                 Exit Sub
             End If
-            faceTotal = faceTotal + 1
-            If f > 0 And f Mod 2000 = 0 Then rc = App.feAppMessage(FCM_NORMAL, "  Faces read: " & CStr(f) & "/" & CStr(nf))
-        Next f
-        If meshMode Then Exit Do
-        sid = ss.Next
-        If sid <= 0 Then Exit Do
-    Loop
-    nt = ns.Count
-    If nt < 3 Then
-        MsgBox "Fewer than 3 solid face nodes.", vbExclamation
+            sid = ss.Next
+        Loop
+    Else
+        If wantSolid Then
+            origElems = emptyIDs
+            origFaces = emptyFaces
+            nf = 0
+            rc = App.feGetElementFaces("BATCH: Select common exterior solid mesh faces", _
+                0, origElems, origFaces, nf, faceElems, faceIds)
+            If rc <> FE_OK Or nf < 1 Then Exit Sub
+            Set seenMeshFaces = CreateObject("Scripting.Dictionary")
+            For f = 0 To nf - 1
+                key = CStr(faceElems(f)) & "/" & CStr(faceIds(f))
+                If Not seenMeshFaces.Exists(key) Then
+                    seenMeshFaces.Add key, True
+                    If chk.Get(CLng(faceElems(f))) <> FE_OK Then
+                        MsgBox "Cannot read solid element " & CStr(faceElems(f)), vbExclamation
+                        Exit Sub
+                    End If
+                    If chk.Type <> FET_L_SOLID And chk.Type <> FET_P_SOLID Then
+                        MsgBox "Select solid mesh faces only in this dialog. No changes made.", vbExclamation
+                        Exit Sub
+                    End If
+                    If Not AddSolidFace(chk, CLng(faceIds(f)), ns, faceSeen) Then Exit Sub
+                    faceTotal = faceTotal + 1
+                End If
+                If f > 0 And f Mod 2000 = 0 Then rc = App.feAppMessage(FCM_NORMAL, "  Faces read: " & CStr(f) & "/" & CStr(nf))
+            Next f
+        End If
+        If wantPlate Then
+            If plateElems.Select(FT_ELEM, True, "BATCH: Select common Plate mesh ELEMENTS (Tri/Quad)") <> FE_OK Then Exit Sub
+            If plateElems.Count = 0 Then Exit Sub
+            rc = plateElems.Reset
+            plateID = plateElems.Next
+            Do While plateID > 0
+                If chk.Get(plateID) <> FE_OK Then
+                    MsgBox "Cannot read selected element " & CStr(plateID), vbExclamation
+                    Exit Sub
+                End If
+                If Not IsStandardPlate(chk) Then
+                    MsgBox "Element " & CStr(plateID) & " is not a supported Plate Tri/Quad element." & vbCrLf & _
+                        "Select only intended Plate elements. No changes made.", vbExclamation
+                    Exit Sub
+                End If
+                If Not AddPlate(chk, plateID, ns, plateNodes, plateSeen, plateCount) Then Exit Sub
+                plateID = plateElems.Next
+            Loop
+        End If
+    End If
+    If wantSolid And faceTotal = 0 Then
+        MsgBox "No solid faces collected. Check selection and mode.", vbExclamation
         Exit Sub
     End If
-    rc = App.feAppMessage(FCM_NORMAL, "Collecting XYZ for " & CStr(nt) & " selected face nodes...")
+    If wantPlate And plateCount = 0 Then
+        MsgBox "No supported plate elements collected. Check selection and mode.", vbExclamation
+        Exit Sub
+    End If
+    rc = App.feAppMessage(FCM_NORMAL, "Collected solid faces: " & CStr(faceTotal) & _
+        "; unique Plate elements: " & CStr(plateCount))
+    nt = ns.Count
+    If nt < 3 Then
+        MsgBox "Fewer than 3 attachment nodes.", vbExclamation
+        Exit Sub
+    End If
+    rc = App.feAppMessage(FCM_NORMAL, "Collecting XYZ for " & CStr(nt) & " selected attachment nodes...")
     rc = nd.GetCoordArray2(ns.ID, nt, coordIds, coordExists, coordXYZ)
     If rc <> FE_OK Or nt < 3 Then
-        MsgBox "Cannot read selected face coordinates.", vbExclamation
+        MsgBox "Cannot read selected attachment coordinates.", vbExclamation
         Exit Sub
     End If
     ReDim ids(0 To nt - 1)
@@ -240,7 +272,7 @@ Sub Main
         py(p) = CDbl(coordXYZ(3 * p + 1))
         pz(p) = CDbl(coordXYZ(3 * p + 2))
     Next p
-    rc = App.feAppMessage(FCM_NORMAL, "Selected face coordinates ready: " & CStr(nt) & " nodes; " & CStr(faceTotal) & " faces.")
+    rc = App.feAppMessage(FCM_NORMAL, "Selected attachment coordinates ready: " & CStr(nt) & " nodes; " & CStr(faceTotal) & " solid faces; " & CStr(plateCount) & " Plate elements.")
 
     ' Index existing rigid connectivity once, rather than asking FEMAP for
     ' every element connected to each candidate node.
@@ -294,7 +326,7 @@ Sub Main
         eid = selectedIDs(targetIndex)
         reason = ""
         rc = App.feAppMessage(FCM_NORMAL, "BATCH " & CStr(targetIndex + 1) & "/" & CStr(targetCount) & _
-            ": finding face nodes within radius for RBE " & CStr(eid) & "...")
+            ": finding attachment nodes within radius for RBE " & CStr(eid) & "...")
         newN = 0
         removedConnected = 0
         maxD2 = 0#
@@ -379,7 +411,7 @@ Sub Main
         Next j
         If conflict Then GoTo SkipElem
         If newN < 1 Then
-            reason = "No eligible selected-face node inside radius"
+            reason = "No eligible selected attachment node inside radius"
             GoTo SkipElem
         End If
         If isRbe3 Then
@@ -557,4 +589,80 @@ Private Function NonCollinear(ByRef picked() As Long, ByVal n As Long, _
             Exit Function
         End If
     Next i
+End Function
+
+' Standard Plate type and topology; excludes other planar element formulations.
+Private Function IsStandardPlate(ByRef e As femap.Elem) As Boolean
+    IsStandardPlate = False
+    If e.Type <> FET_L_PLATE And e.Type <> FET_P_PLATE Then Exit Function
+    Select Case e.topology
+        Case 2, 3, 4, 5 ' Tri3, Tri6, Quad4, Quad8
+            IsStandardPlate = True
+    End Select
+End Function
+
+' Solid path: never include nodes from unselected faces of the solid element.
+Private Function AddSolidFace(ByRef e As femap.Elem, ByVal faceID As Long, _
+    ByRef ns As femap.Set, ByRef seen As Object) As Boolean
+    Dim rc As Long, q As Long, nid As Long, n As Long, fn As Variant, key As String
+    AddSolidFace = False
+    seen.RemoveAll
+    rc = e.GetFaceNodes(faceID, fn)
+    If rc <> FE_OK Then
+        MsgBox "Cannot read solid face nodes for element " & CStr(e.ID), vbExclamation
+        Exit Function
+    End If
+    For q = LBound(fn) To UBound(fn)
+        nid = CLng(fn(q))
+        If nid > 0 Then
+            key = CStr(nid)
+            If Not seen.Exists(key) Then
+                seen.Add key, True
+                rc = ns.Add(nid)
+                n = n + 1
+            End If
+        End If
+    Next q
+    If n < 3 Then
+        MsgBox "Invalid solid face on element " & CStr(e.ID) & ", face " & CStr(faceID), vbExclamation
+        Exit Function
+    End If
+    AddSolidFace = True
+End Function
+
+' Plate path: retrieve actual element connectivity, not a solid face or shell edge.
+' The same node set rule is used by the original BAS for the rigid ownership index.
+Private Function AddPlate(ByRef e As femap.Elem, ByVal eid As Long, _
+    ByRef ns As femap.Set, ByRef tmp As femap.Set, ByRef seen As Object, _
+    ByRef plateCount As Long) As Boolean
+    Dim rc As Long, nid As Long, expected As Long, key As String
+    AddPlate = False
+    key = CStr(eid)
+    If seen.Exists(key) Then
+        AddPlate = True
+        Exit Function
+    End If
+    Select Case e.topology
+        Case 2: expected = 3
+        Case 3: expected = 6
+        Case 4: expected = 4
+        Case 5: expected = 8
+        Case Else: Exit Function
+    End Select
+    rc = tmp.Clear
+    rc = tmp.AddRule(eid, FGD_NODE_ONELEM)
+    If rc <> FE_OK Or tmp.Count <> expected Then
+        MsgBox "Invalid or incomplete Plate connectivity on element " & CStr(eid) & _
+            ". Expected " & CStr(expected) & " unique nodes; found " & CStr(tmp.Count), vbExclamation
+        Exit Function
+    End If
+    rc = tmp.Reset
+    nid = tmp.Next
+    Do While nid > 0
+        rc = ns.Add(nid)
+        nid = tmp.Next
+    Loop
+    seen.Add key, True
+    plateCount = plateCount + 1
+    AddPlate = True
 End Function
