@@ -1,22 +1,18 @@
 Option Explicit
 
-' FEMAP WinWrap Basic - v1 experimental cylindrical glue array.
-' Creates independent RBE2 centers at identical XYZ, RBE2/CBUSH/RBE2.
-' K1/K4 point inward; K2/K5 tangential; K3/K6 along the cylinder axis.
-' Existing six-DOF CBUSH Property must be created before running.
-' Select ONLY meshed coaxial cylindrical attachment CAD surfaces.
-' First glue center: pick a point or enter XYZ (sets height and angle).
-' Glue diameter is in model units; surface distance uses arc length and height.
-' Preview is read-only. No existing mesh, property or elements are edited.
-' Never equivalence/merge the two coincident center nodes.
-' 1. 글루바깥족선택(링-렌즈사이면 링내부)
-' 2. 글루안쪽면선택(렌즈표면)
-' 3. 글루 패드의 중심점선택(링의 글루홀이나 렌즈 표면의 글루중심점 등 상관없음. 어차피 자동으로 글루체적의 중심으로 zerogap coincident만들어줌. 단순히 어디에 몇개를 배치할지 확인하기 위한 시작점)
-' 4. 글루 갯수입력
-' 5. 글루 직경(반지름아님, mks면 m로, mm 단위계면 mm로 입력해야함)
-' 6. cbush 프로퍼티 선택
-' 7. yes 
-' 8. 좌표계 포함 자동생성. 손계산을 통해 렌즈 1차모드가 일치함을 확인
+' FEMAP WinWrap Basic - Cylindrical Glue V3, Solid / Plate integrated.
+' Based on the supplied Solid V2. CAD cylindrical surfaces with associated mesh.
+' Auto-detect each side independently: standard solid or standard Plate (Tri3/6, Quad4/8).
+' Mixed element families on ONE side are rejected to prevent ambiguous attachment.
+' Solid RBE2 mask 123; Plate RBE2 mask 123 (default) or 123456 by explicit choice.
+' Plate radial offset is USER supplied: physical glue radius minus selected CAD radius.
+' Positive offset is away from axis; negative toward axis. Zero if CAD is actual glue face.
+' Account for thickness, property/element reference offsets yourself; no automatic inference.
+' Physical glue radii determine patch arc length and coincident CBUSH midpoint.
+' Actual mesh nodes are never moved. Existing entities and property are never edited.
+' Existing V2 footprint, axis, coordinate system and CBUSH construction retained.
+' No merge/equivalence of the two coincident center nodes. Test on saved model copy.
+' CAD-less mesh/DAT, laminate and noncylindrical surfaces not supported in this version.
 
 Const PI As Double = 3.14159265358979
 
@@ -47,6 +43,10 @@ Sub Main
     Dim nCreated As Long, eCreated As Long, cCreated As Long, done As Long
     Dim nodeA As Long, nodeB As Long, cid As Long, eid As Long
     Dim creating As Boolean
+    Dim kindIn As Long, kindOut As Long, swapKind As Long
+    Dim dofIn As Long, dofOut As Long, swapDof As Long
+    Dim cadIn As Double, cadOut As Double, offIn As Double, offOut As Double
+    Dim swapValue As Double, cadDelta As Double, glueDelta As Double
     On Error GoTo RuntimeError
 
     If inner.Select(FT_SURFACE, True, "Side A: select cylindrical attachment surface(s) on first part") <> FE_OK Then Exit Sub
@@ -55,7 +55,8 @@ Sub Main
     If outer.Count = 0 Then Exit Sub
     aIDs = SurfaceIDs(inner)
     bIDs = SurfaceIDs(outer)
-    rc = App.feAppMessage(FCM_NORMAL, "--- CYLINDRICAL GLUE V2: selected surfaces (no changes) ---")
+    If Len(aIDs) = 0 Or Len(bIDs) = 0 Then Exit Sub
+    rc = App.feAppMessage(FCM_NORMAL, "--- CYLINDRICAL GLUE V3: selected surfaces (no changes) ---")
     rc = App.feAppMessage(FCM_NORMAL, "Side A Surface IDs: " & aIDs)
     rc = App.feAppMessage(FCM_NORMAL, "Side B Surface IDs: " & bIDs)
     rc = inner.Reset
@@ -114,15 +115,38 @@ Sub Main
         "Confirm its Type is CBUSH (NOT Other or CBUSH1D), with your K1-K6." & vbCrLf & _
         "The property will not be modified.", vbYesNo Or vbQuestion Or vbDefaultButton2, "Check CBUSH property") <> vbYes Then Exit Sub
 
-    stage = "Reading Side A solid faces and cylinder radius"
+    stage = "Reading Side A mesh and CAD cylinder radius"
     rc = App.feAppMessage(FCM_NORMAL, "--- CYLINDRICAL GLUE PREVIEW (no model changes) ---")
-    If Not CollectSide(App, inner, axisBase, axis, innerIDs, innerXYZ, nIn, rIn, why) Then GoTo Rejected
-    rc = App.feAppMessage(FCM_NORMAL, "SIDE A radius=" & CStr(rIn) & "; Surface IDs=" & aIDs)
-    stage = "Reading Side B solid faces and cylinder radius"
-    If Not CollectSide(App, outer, axisBase, axis, outerIDs, outerXYZ, nOut, rOut, why) Then GoTo Rejected
-    rc = App.feAppMessage(FCM_NORMAL, "SIDE B radius=" & CStr(rOut) & "; Surface IDs=" & bIDs)
-    rc = App.feAppMessage(FCM_NORMAL, "Signed radius difference B-A=" & CStr(rOut - rIn))
-    If rIn <= 0# Or rOut <= 0# Then GoTo Rejected
+    If Not CollectSide(App, inner, axisBase, axis, innerIDs, innerXYZ, nIn, cadIn, kindIn, why) Then GoTo Rejected
+    rc = App.feAppMessage(FCM_NORMAL, "SIDE A: " & FamilyText(kindIn) & "; CAD radius=" & CStr(cadIn) & "; Surface IDs=" & aIDs)
+    stage = "Reading Side B mesh and CAD cylinder radius"
+    If Not CollectSide(App, outer, axisBase, axis, outerIDs, outerXYZ, nOut, cadOut, kindOut, why) Then GoTo Rejected
+    rc = App.feAppMessage(FCM_NORMAL, "SIDE B: " & FamilyText(kindOut) & "; CAD radius=" & CStr(cadOut) & "; Surface IDs=" & bIDs)
+    stage = "Configuring attachment DOFs and physical glue radii"
+    If Not ConfigureSide("A", kindIn, cadIn, dofIn, offIn) Then Exit Sub
+    If Not ConfigureSide("B", kindOut, cadOut, dofOut, offOut) Then Exit Sub
+    rIn = cadIn + offIn
+    rOut = cadOut + offOut
+    rc = App.feAppMessage(FCM_NORMAL, "SIDE A: CAD=" & CStr(cadIn) & "; offset=" & CStr(offIn) & "; glue R=" & CStr(rIn) & "; DOF=" & DofText(dofIn))
+    rc = App.feAppMessage(FCM_NORMAL, "SIDE B: CAD=" & CStr(cadOut) & "; offset=" & CStr(offOut) & "; glue R=" & CStr(rOut) & "; DOF=" & DofText(dofOut))
+    If rIn <= 0# Or rOut <= 0# Then
+        why = "Physical glue radii must be positive. Check signed offsets."
+        GoTo Rejected
+    End If
+    cadDelta = cadOut - cadIn
+    glueDelta = rOut - rIn
+    ' Do not silently swap sides if an offset has made physical faces cross.
+    If (kindIn = 2 Or kindOut = 2) And cadDelta * glueDelta < 0# Then
+        why = "Offsets reverse the CAD radius order (possible overlap/interference). Check physical faces."
+        GoTo Rejected
+    End If
+    If kindIn = 2 Or kindOut = 2 Then
+        If Abs(glueDelta) <= 0.000000001 * (1# + rIn + rOut) Then
+            If MsgBox("Physical glue radii are coincident or almost equal." & vbCrLf & _
+                "Confirm this is intentional and the sides are distinct parts.", _
+                vbYesNo Or vbQuestion Or vbDefaultButton2, "Check physical gap") <> vbYes Then Exit Sub
+        End If
+    End If
     stage = "Checking selected cylinder order"
     innerLabel = aIDs
     outerLabel = bIDs
@@ -139,6 +163,18 @@ Sub Main
         swapRadius = rIn
         rIn = rOut
         rOut = swapRadius
+        swapKind = kindIn
+        kindIn = kindOut
+        kindOut = swapKind
+        swapDof = dofIn
+        dofIn = dofOut
+        dofOut = swapDof
+        swapValue = cadIn
+        cadIn = cadOut
+        cadOut = swapValue
+        swapValue = offIn
+        offIn = offOut
+        offOut = swapValue
         swapCount = nIn
         nIn = nOut
         nOut = swapCount
@@ -157,6 +193,8 @@ Sub Main
     End If
     rc = App.feAppMessage(FCM_NORMAL, "FINAL order: " & orderText)
     rc = App.feAppMessage(FCM_NORMAL, "FINAL inner Surface IDs=" & innerLabel & "; outer Surface IDs=" & outerLabel)
+    rc = App.feAppMessage(FCM_NORMAL, "INNER " & FamilyText(kindIn) & "; CAD R=" & CStr(cadIn) & "; offset=" & CStr(offIn) & "; DOF=" & DofText(dofIn))
+    rc = App.feAppMessage(FCM_NORMAL, "OUTER " & FamilyText(kindOut) & "; CAD R=" & CStr(cadOut) & "; offset=" & CStr(offOut) & "; DOF=" & DofText(dofOut))
     If diameter >= PI * rIn Then
         why = "Glue diameter too large for this cylinder."
         GoTo Rejected
@@ -203,13 +241,16 @@ Sub Main
     rc = App.feAppMessage(FCM_NORMAL, "PREVIEW OK: " & CStr(2 * n) & " nodes, " & CStr(2 * n) & " RBE2, " & CStr(n) & " CBUSH, " & CStr(n) & " coordinate systems.")
     msg = "Create " & CStr(n) & " zero-length CBUSH connections?" & vbCrLf & _
         "Surface order: " & orderText & vbCrLf & _
-        "Inner diameter: " & CStr(2# * rIn) & vbCrLf & _
-        "Outer diameter: " & CStr(2# * rOut) & vbCrLf & _
-        "Gap: " & CStr(rOut - rIn) & vbCrLf & _
+        "Inner: " & FamilyText(kindIn) & "; DOF " & DofText(dofIn) & vbCrLf & _
+        "  CAD R=" & CStr(cadIn) & "; offset=" & CStr(offIn) & vbCrLf & _
+        "Outer: " & FamilyText(kindOut) & "; DOF " & DofText(dofOut) & vbCrLf & _
+        "  CAD R=" & CStr(cadOut) & "; offset=" & CStr(offOut) & vbCrLf & _
+        "Physical inner diameter: " & CStr(2# * rIn) & vbCrLf & _
+        "Physical outer diameter: " & CStr(2# * rOut) & vbCrLf & _
+        "Physical gap: " & CStr(rOut - rIn) & vbCrLf & _
         "CBUSH radius: " & CStr(rMid) & vbCrLf & _
         "Glue diameter: " & CStr(diameter) & vbCrLf & _
-        "K1: inward, K2: tangent, K3: cylinder axis." & vbCrLf & _
-        "RBE2 dependent DOFs: 123 (solid mesh)." & vbCrLf & _
+        "K1: inward, K2: negative circumferential tangent, K3: axis." & vbCrLf & _
         "Check Messages for all positions and node counts first." & vbCrLf & _
         "Test on a saved COPY. No merges allowed."
     If MsgBox(msg, vbYesNo Or vbQuestion Or vbDefaultButton2, "Preview - create connections?") <> vbYes Then Exit Sub
@@ -255,18 +296,18 @@ Sub Main
         If LengthOf(SubV(checkA, midXYZ)) > 0.000001 Then GoTo WriteFailed
         stage = "Glue " & CStr(i + 1) & ": inner RBE2"
         testNodes = planIn(i)
-        eid = CreateRBE2(App, nodeA, testNodes)
+        eid = CreateRBE2(App, nodeA, testNodes, dofIn)
         If eid <= 0 Then GoTo WriteFailed
         eCreated = eCreated + 1
         rc = App.feAppMessage(FCM_NORMAL, "Created inner RBE2 " & CStr(eid))
-        If Not CheckRBE2(App, eid, nodeA, testNodes) Then GoTo WriteFailed
+        If Not CheckRBE2(App, eid, nodeA, testNodes, dofIn) Then GoTo WriteFailed
         stage = "Glue " & CStr(i + 1) & ": outer RBE2"
         testNodes = planOut(i)
-        eid = CreateRBE2(App, nodeB, testNodes)
+        eid = CreateRBE2(App, nodeB, testNodes, dofOut)
         If eid <= 0 Then GoTo WriteFailed
         eCreated = eCreated + 1
         rc = App.feAppMessage(FCM_NORMAL, "Created outer RBE2 " & CStr(eid))
-        If Not CheckRBE2(App, eid, nodeB, testNodes) Then GoTo WriteFailed
+        If Not CheckRBE2(App, eid, nodeB, testNodes, dofOut) Then GoTo WriteFailed
 
         stage = "Glue " & CStr(i + 1) & ": zero-length CBUSH"
         Set el = App.feElem
@@ -296,7 +337,7 @@ Sub Main
     rc = App.feViewRegenerate(0)
     rc = App.feAppMessage(FCM_NORMAL, "DONE: " & CStr(done) & " complete zero-length glue connections. Do NOT merge coincident nodes.")
     MsgBox CStr(done) & " glue connections created." & vbCrLf & _
-        "Check RBE2 DOF 123, CBUSH Orientation CSys, and exported CBUSH/PBUSH cards." & vbCrLf & _
+        "Check RBE2 masks, CBUSH Orientation CSys, and exported RBE2/CBUSH/PBUSH cards." & vbCrLf & _
         "Never merge the coincident center nodes.", vbInformation, "Complete"
     Exit Sub
 
@@ -338,19 +379,24 @@ Function SurfaceIDs(ss As femap.Set) As String
     SurfaceIDs = s
 End Function
 
-' Collect solid face nodes and validate revolution axis/radius of every surface.
-Function CollectSide(App As femap.model, faces As femap.Set, axisBase As Variant, axis As Variant, ids As Variant, xyz As Variant, count As Long, radius As Double, why As String) As Boolean
-    Dim sf As femap.Surface, el As femap.Elem, nd As femap.Node, nodes As femap.Set
+' Collect actual Solid face or Plate connectivity; validate CAD cylinder axis/radius.
+Function CollectSide(App As femap.model, faces As femap.Set, axisBase As Variant, axis As Variant, ids As Variant, xyz As Variant, count As Long, radius As Double, family As Long, why As String) As Boolean
+    Dim sf As femap.Surface, el As femap.Elem, nd As femap.Node, nodes As femap.Set, plateNodes As femap.Set
     Set sf = App.feSurface
     Set el = App.feElem
     Set nd = App.feNode
     Set nodes = App.feSet
+    Set plateNodes = App.feSet
     Dim sid As Long, rc As Long, nf As Long, j As Long, k As Long, nid As Long
     Dim ef As Variant, fi As Variant, fn As Variant, good As Variant
     Dim b As Variant, a As Variant, diff As Variant, point As Variant, projected As Variant, v As Variant
     Dim r As Double, tol As Double, stepF As Long, f As Long, nsample As Long
     Dim rawR As Double, rawMin As Double, rawMax As Double, cadMin As Double, cadMax As Double
     Dim rawCount As Long, surfaceCount As Long, axisOffset As Double
+    Dim elementFamily As Long, expected As Long, sampleLast As Long, q As Long
+    Dim plateArray() As Long, uniqueFace As Object
+    family = 0
+    Set uniqueFace = CreateObject("Scripting.Dictionary")
     rc = faces.Reset
     sid = faces.Next
     Do While sid > 0
@@ -371,12 +417,12 @@ Function CollectSide(App As femap.model, faces As femap.Set, axisBase As Variant
         End If
         If sf.Get(sid) <> FE_OK Then Exit Function
         nf = 0
-        rc = sf.ElementFaces(False, True, False, nf, ef, fi)
+        rc = sf.ElementFaces(True, True, False, nf, ef, fi)
         If rc <> FE_OK Or nf < 1 Then
-            why = why & ": no associated solid mesh faces."
+            why = why & ": no associated Solid or Plate mesh faces."
             Exit Function
         End If
-        rc = App.feAppMessage(FCM_NORMAL, why & ": " & CStr(nf) & " solid faces")
+        rc = App.feAppMessage(FCM_NORMAL, why & ": " & CStr(nf) & " candidate element faces")
         rawMin = 1.0E+30
         rawMax = 0#
         cadMin = 1.0E+30
@@ -387,18 +433,76 @@ Function CollectSide(App As femap.model, faces As femap.Set, axisBase As Variant
         If stepF < 1 Then stepF = 1
         For f = 0 To nf - 1
             If el.Get(CLng(ef(f))) <> FE_OK Then Exit Function
-            If el.GetFaceNodes(CLng(fi(f)), fn) <> FE_OK Then Exit Function
-            For j = 0 To 7
+            elementFamily = 0
+            If el.Type = FET_L_SOLID Or el.Type = FET_P_SOLID Then
+                elementFamily = 1
+            ElseIf el.Type = FET_L_PLATE Or el.Type = FET_P_PLATE Then
+                elementFamily = 2
+            Else
+                why = "Unsupported element type " & CStr(el.Type) & " on Surface " & CStr(sid) & ". Select standard Solid or Plate only."
+                Exit Function
+            End If
+            If family = 0 Then family = elementFamily
+            If family <> elementFamily Then
+                why = "Mixed Solid and Plate on ONE side. Select one element family per side."
+                Exit Function
+            End If
+            If elementFamily = 1 Then
+                If el.GetFaceNodes(CLng(fi(f)), fn) <> FE_OK Then Exit Function
+                sampleLast = LBound(fn) + 3
+                If sampleLast > UBound(fn) Then sampleLast = UBound(fn)
+            Else
+                Select Case el.topology
+                    Case 2: expected = 3
+                    Case 3: expected = 6
+                    Case 4: expected = 4
+                    Case 5: expected = 8
+                    Case Else
+                        why = "Unsupported Plate topology at element " & CStr(ef(f))
+                        Exit Function
+                End Select
+                rc = plateNodes.Clear
+                rc = plateNodes.AddRule(CLng(ef(f)), FGD_NODE_ONELEM)
+                If rc <> FE_OK Or plateNodes.Count <> expected Then
+                    why = "Invalid/incomplete Plate connectivity at element " & CStr(ef(f)) & "; expected " & CStr(expected) & " unique nodes."
+                    Exit Function
+                End If
+                ReDim plateArray(0 To expected - 1)
+                rc = plateNodes.Reset
+                nid = plateNodes.Next
+                q = 0
+                Do While nid > 0
+                    If q >= expected Then Exit Function
+                    plateArray(q) = nid
+                    q = q + 1
+                    nid = plateNodes.Next
+                Loop
+                If q <> expected Then Exit Function
+                fn = plateArray
+                ' On sampled Plate elements check all actual nodes, including midsides.
+                sampleLast = UBound(fn)
+            End If
+            uniqueFace.RemoveAll
+            For j = LBound(fn) To UBound(fn)
                 nid = CLng(fn(j))
-                If nid > 0 Then rc = nodes.Add(nid)
+                If nid > 0 Then
+                    If Not uniqueFace.Exists(CStr(nid)) Then
+                        uniqueFace.Add CStr(nid), True
+                        rc = nodes.Add(nid)
+                    End If
+                End If
             Next j
+            If uniqueFace.Count < 3 Then
+                why = "Invalid attachment face at element " & CStr(ef(f))
+                Exit Function
+            End If
             ' Obtain actual CAD radius from projected mesh coordinates, not facet centroids.
             If f Mod stepF = 0 Or f = nf - 1 Then
-                For k = 0 To 3
+                For k = LBound(fn) To sampleLast
                     nid = CLng(fn(k))
                     If nid > 0 Then
                         If App.feCoordOnNode(nid, point) <> FE_OK Then Exit Function
-                        If k < 3 Then
+                        If elementFamily = 2 Or k - LBound(fn) < 3 Then
                             v = SubV(point, axisBase)
                             v = SubV(v, ScaleV(axis, DotV(v, axis)))
                             rawR = LengthOf(v)
@@ -438,14 +542,67 @@ Function CollectSide(App As femap.model, faces As femap.Set, axisBase As Variant
         sid = faces.Next
     Loop
     count = nodes.Count
-    If count < 3 Or nsample = 0 Then Exit Function
+    If count < 3 Or nsample = 0 Or family = 0 Then Exit Function
     rc = nd.GetCoordArray2(nodes.ID, count, ids, good, xyz)
-    If rc <> FE_OK Then Exit Function
+    If rc <> FE_OK Or count < 3 Then Exit Function
     For j = 0 To count - 1
         If Not CBool(good(j)) Then Exit Function
     Next j
     why = ""
     CollectSide = True
+End Function
+
+Function FamilyText(family As Long) As String
+    Select Case family
+        Case 1: FamilyText = "Solid"
+        Case 2: FamilyText = "Plate"
+        Case Else: FamilyText = "Unknown"
+    End Select
+End Function
+
+Function DofText(maskCount As Long) As String
+    If maskCount = 6 Then
+        DofText = "123456"
+    Else
+        DofText = "123"
+    End If
+End Function
+
+' Use CAD as reference for physical glue location. Offset is explicitly supplied.
+' Never infer thickness sign or property/element offset from shell normal.
+Function ConfigureSide(sideName As String, family As Long, cadRadius As Double, maskCount As Long, radialOffset As Double) As Boolean
+    Dim answer As String, choice As Long
+    ConfigureSide = False
+    maskCount = 3
+    radialOffset = 0#
+    If family = 1 Then
+        ConfigureSide = True
+        Exit Function
+    End If
+    If family <> 2 Then Exit Function
+    choice = MsgBox("Side " & sideName & " is Plate." & vbCrLf & _
+        "Yes = RBE2 123 (translations, recommended starting point)." & vbCrLf & _
+        "No = RBE2 123456 (also constrain shell rotations)." & vbCrLf & _
+        "Cancel = stop. 123456 may artificially stiffen the patch.", _
+        vbYesNoCancel Or vbQuestion Or vbDefaultButton1, "Plate RBE2 DOFs")
+    If choice = vbCancel Then Exit Function
+    If choice = vbNo Then maskCount = 6
+    Do
+        answer = InputBox("Side " & sideName & " Plate CAD radius: " & CStr(cadRadius) & vbCrLf & _
+            "Enter SIGNED radial offset from selected CAD surface to physical glue face." & vbCrLf & _
+            "+ outward (larger R); - inward (smaller R). Model length units." & vbCrLf & _
+            "0 if CAD is the physical face or reference-face approximation is intended." & vbCrLf & _
+            "For true midsurface with no extra offset, use +t/2 or -t/2 (numeric)." & vbCrLf & _
+            "Include actual thickness/reference offsets yourself; no auto correction.", _
+            "Plate physical glue face", "0")
+        If Len(Trim$(answer)) = 0 Then Exit Function
+        If IsNumeric(answer) Then
+            radialOffset = CDbl(answer)
+            If cadRadius + radialOffset > 0# Then Exit Do
+        End If
+        MsgBox "Enter numeric offset giving a positive physical glue radius.", vbExclamation
+    Loop
+    ConfigureSide = True
 End Function
 
 ' Conservative: reject any patch using an already connected rigid node.
@@ -616,13 +773,14 @@ Function CreateCenter(App As femap.model, xyz As Variant) As Long
     CreateCenter = nid
 End Function
 
-Function CreateRBE2(App As femap.model, center As Long, nodes As Variant) As Long
+Function CreateRBE2(App As femap.model, center As Long, nodes As Variant, maskCount As Long) As Long
     Dim el As femap.Elem, n As Long, i As Long, eid As Long
     Dim faces() As Long, weights() As Double, dofs() As Long
     Dim vf As Variant, vw As Variant, vd As Variant
     Set el = App.feElem
     n = UBound(nodes) + 1
     If n < 3 Then Exit Function
+    If maskCount <> 3 And maskCount <> 6 Then Exit Function
     ReDim faces(0 To n - 1)
     ReDim weights(0 To n - 1)
     ReDim dofs(0 To 6 * n - 1)
@@ -633,7 +791,7 @@ Function CreateRBE2(App As femap.model, center As Long, nodes As Variant) As Lon
     el.RigidInterpolate = False
     el.node(0) = center
     For i = 0 To 5
-        el.release(0, i) = (i < 3)
+        el.release(0, i) = (i < maskCount)
     Next i
     vf = faces
     vw = weights
@@ -645,7 +803,7 @@ Function CreateRBE2(App As femap.model, center As Long, nodes As Variant) As Lon
     CreateRBE2 = eid
 End Function
 
-Function CheckRBE2(App As femap.model, eid As Long, center As Long, expected As Variant) As Boolean
+Function CheckRBE2(App As femap.model, eid As Long, center As Long, expected As Variant, maskCount As Long) As Boolean
     Dim el As femap.Elem, n As Long, j As Long, found As Object, key As String
     Dim actual As Variant, f As Variant, w As Variant, d As Variant
     Set el = App.feElem
@@ -653,7 +811,7 @@ Function CheckRBE2(App As femap.model, eid As Long, center As Long, expected As 
     If el.Type <> 29 Or el.topology <> 13 Or CBool(el.RigidInterpolate) Then Exit Function
     If el.node(0) <> center Then Exit Function
     For j = 0 To 5
-        If CBool(el.release(0, j)) <> (j < 3) Then Exit Function
+        If CBool(el.release(0, j)) <> (j < maskCount) Then Exit Function
     Next j
     If el.GetNodeList(0, n, actual, f, w, d) <> FE_OK Then Exit Function
     If n <> UBound(expected) + 1 Then Exit Function
