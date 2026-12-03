@@ -1,0 +1,196 @@
+Option Explicit
+
+' FEMAP API Programming: direct Plate/Solid connectivity check.
+' Rigid element type 29 includes RBE2/RBE3 and may include other rigid forms.
+' For standard RBE2/RBE3, Node(0) is the central/reference node.
+' Model elements, nodes, properties and constraints are not modified.
+' Only new result groups are saved. Existing groups are not overwritten.
+' modal 해석전 돌릴것. 허공에 떠있거나 연결안된 rbe2 rbe3찾는 스크립트 
+
+Sub Main
+    Dim App As femap.model
+    Set App = feFemap()
+
+    Dim rigid As femap.Set, mesh As femap.Set, meshNodes As femap.Set
+    Dim rNodes As femap.Set, fullE As femap.Set, fullN As femap.Set
+    Dim partE As femap.Set, partN As femap.Set, reviewE As femap.Set
+    Dim missing As femap.Set
+    Dim el As femap.Elem
+    Set rigid = App.feSet
+    Set mesh = App.feSet
+    Set meshNodes = App.feSet
+    Set rNodes = App.feSet
+    Set fullE = App.feSet
+    Set fullN = App.feSet
+    Set partE = App.feSet
+    Set partN = App.feSet
+    Set reviewE = App.feSet
+    Set missing = App.feSet
+    Set el = App.feElem
+
+    Dim rc As Long, eid As Long, nid As Long, center As Long
+    Dim legs As Long, bad As Long, checked As Long, good As Long
+    Dim t As Variant, types As Variant, centerOnMesh As Boolean
+    Dim detail As String, summary As String, stage As String
+    Dim gFull As Long, gPart As Long, gReview As Long
+    On Error GoTo RuntimeError
+
+    stage = "Select rigid elements"
+    rc = rigid.AddRule(29, FGD_ELEM_BYTYPE)
+    If rc <> FE_OK And rc <> FE_NOT_EXIST Then GoTo ApiError
+    If rigid.Count() = 0 Then
+        MsgBox "No rigid elements (type 29) found."
+        Exit Sub
+    End If
+
+    ' Linear/parabolic Plate, Laminate and Solid (including midside nodes).
+    ' Add other shell families here if needed, e.g. membrane 13,14.
+    types = Array(17, 18, 21, 22, 25, 26)
+    For Each t In types
+        stage = "Select mesh element type " & CStr(t)
+        rc = mesh.AddRule(CLng(t), FGD_ELEM_BYTYPE)
+        If rc <> FE_OK And rc <> FE_NOT_EXIST Then GoTo ApiError
+    Next t
+    If mesh.Count() > 0 Then
+        stage = "Collect Plate/Solid mesh nodes"
+        rc = meshNodes.AddSetRule(mesh.ID, FGD_NODE_ONELEM)
+        If rc <> FE_OK Then GoTo ApiError
+        If meshNodes.Count() = 0 Then GoTo ApiError
+    End If
+    rc = App.feAppMessage(FCM_NORMAL, "--- RBE direct mesh connectivity check ---")
+    rc = App.feAppMessage(FCM_NORMAL, "Plate/Laminate/Solid elements: " & CStr(mesh.Count()) & "; mesh nodes: " & CStr(meshNodes.Count()))
+    If mesh.Count() = 0 Then
+        rc = App.feAppMessage(FCM_NORMAL, "WARNING: No target mesh elements; all standard RBEs will be flagged.")
+    End If
+
+    eid = rigid.First()
+    While eid > 0
+        stage = "Read rigid element " & CStr(eid)
+        rc = el.Get(eid)
+        If rc <> FE_OK Then GoTo ApiError
+        center = el.Node(0)
+
+        rc = rNodes.Clear()
+        If rc <> FE_OK Then GoTo ApiError
+        rc = missing.Clear()
+        If rc <> FE_OK Then GoTo ApiError
+        stage = "Collect nodes of element " & CStr(eid)
+        rc = rNodes.AddRule(eid, FGD_NODE_ONELEM)
+        If rc <> FE_OK And rc <> FE_NOT_EXIST Then GoTo ApiError
+
+        ' Non-standard/empty rigid data is sent for manual review.
+        If center <= 0 Or rNodes.Count() = 0 Then
+            rc = reviewE.Add(eid)
+            rc = App.feAppMessage(FCM_NORMAL, "REVIEW: EID=" & CStr(eid) & " (no reference node or node list)")
+        Else
+            legs = 0
+            bad = 0
+            detail = ""
+            centerOnMesh = False
+            If meshNodes.Count() > 0 Then centerOnMesh = meshNodes.IsAdded(center)
+            nid = rNodes.First()
+            While nid > 0
+                If nid <> center Then
+                    legs = legs + 1
+                    If Not meshNodes.IsAdded(nid) Then
+                        bad = bad + 1
+                        rc = missing.Add(nid)
+                        If rc <> FE_OK Then GoTo ApiError
+                    End If
+                End If
+                nid = rNodes.Next()
+            Wend
+
+            If legs = 0 Then
+                rc = reviewE.Add(eid)
+                rc = App.feAppMessage(FCM_NORMAL, "REVIEW: EID=" & CStr(eid) & " (no spider legs)")
+            Else
+                checked = checked + 1
+                If bad = 0 Then
+                    good = good + 1
+                Else
+                    If bad = legs And Not centerOnMesh Then
+                        stage = "Record fully floating element " & CStr(eid)
+                        rc = fullE.Add(eid)
+                        If rc <> FE_OK Then GoTo ApiError
+                        rc = fullN.AddSet(rNodes.ID)
+                        If rc <> FE_OK Then GoTo ApiError
+                        If Not fullN.IsAdded(center) Then
+                            rc = fullN.Add(center)
+                            If rc <> FE_OK Then GoTo ApiError
+                        End If
+                        detail = "FLOATING"
+                    Else
+                        stage = "Record partially floating element " & CStr(eid)
+                        rc = partE.Add(eid)
+                        If rc <> FE_OK Then GoTo ApiError
+                        rc = partN.AddSet(missing.ID)
+                        If rc <> FE_OK Then GoTo ApiError
+                        detail = "PARTIAL"
+                    End If
+                    rc = App.feAppMessage(FCM_NORMAL, detail & ": EID=" & CStr(eid) & "; center=" & CStr(center) & "; missing legs=" & CStr(bad) & "/" & CStr(legs))
+                    nid = missing.First()
+                    While nid > 0
+                        rc = App.feAppMessage(FCM_NORMAL, "    Unattached leg node: " & CStr(nid))
+                        nid = missing.Next()
+                    Wend
+                End If
+            End If
+        End If
+        eid = rigid.Next()
+    Wend
+
+    stage = "Create result groups"
+    gFull = SaveResultGroup(App, fullE, fullN, "RBE_FLOATING_NO_PLATE_SOLID")
+    gPart = SaveResultGroup(App, partE, partN, "RBE_PARTIAL_NO_PLATE_SOLID")
+    Set missing = App.feSet
+    gReview = SaveResultGroup(App, reviewE, missing, "RBE_REVIEW_NODE_DATA")
+    If gFull < 0 Or gPart < 0 Or gReview < 0 Then GoTo ApiError
+
+    summary = "Rigid elements found: " & CStr(rigid.Count()) & vbCrLf & _
+              "Checked: " & CStr(checked) & vbCrLf & _
+              "OK: " & CStr(good) & vbCrLf & _
+              "FLOATING: " & CStr(fullE.Count()) & " (Group " & GroupText(gFull) & ")" & vbCrLf & _
+              "PARTIAL: " & CStr(partE.Count()) & " (Group " & GroupText(gPart) & ")" & vbCrLf & _
+              "REVIEW: " & CStr(reviewE.Count()) & " (Group " & GroupText(gReview) & ")"
+    rc = App.feAppMessage(FCM_NORMAL, summary)
+    rc = App.feViewRegenerate(0)
+    MsgBox summary, vbInformation, "RBE Connectivity Check"
+    Exit Sub
+
+ApiError:
+    rc = App.feAppMessage(FCM_ERROR, "RBE check stopped: " & stage & ". Results may be incomplete.")
+    MsgBox "API error at: " & stage & vbCrLf & "Results may be incomplete.", vbExclamation
+    Exit Sub
+RuntimeError:
+    MsgBox "Runtime error at: " & stage & vbCrLf & Err.Description, vbExclamation
+End Sub
+
+Private Function SaveResultGroup(ByVal App As femap.model, ByVal es As femap.Set, ByVal ns As femap.Set, ByVal title As String) As Long
+    Dim g As femap.Group
+    Dim rc As Long, gid As Long
+    SaveResultGroup = 0
+    If es.Count() = 0 Then Exit Function
+    SaveResultGroup = -1
+    Set g = App.feGroup
+    gid = g.NextEmptyID
+    If gid <= 0 Then Exit Function
+    g.title = title
+    rc = g.SetAdd(FT_ELEM, es.ID)
+    If rc <> FE_OK Then Exit Function
+    If ns.Count() > 0 Then
+        rc = g.SetAdd(FT_NODE, ns.ID)
+        If rc <> FE_OK Then Exit Function
+    End If
+    rc = g.Put(gid)
+    If rc <> FE_OK Then Exit Function
+    SaveResultGroup = gid
+End Function
+
+Private Function GroupText(ByVal gid As Long) As String
+    If gid = 0 Then
+        GroupText = "none"
+    Else
+        GroupText = CStr(gid)
+    End If
+End Function
