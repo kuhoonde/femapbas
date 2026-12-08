@@ -1,0 +1,208 @@
+"""Independent two-temperature diffuse-gray radiation pre-check for Femap DAT.
+Requires Python 3.11/3.12, numpy, numba. No Nastran license.
+"""
+import argparse, csv, re, math, sys, time, html
+from pathlib import Path
+from collections import defaultdict
+import numpy as np
+from numba import njit
+SIGMA=5.670374419e-8
+FACES={'CTETRA':(4,[(0,1,2),(0,3,1),(1,3,2),(2,3,0)]),'CHEXA':(8,[(0,1,2,3),(4,5,6,7),(0,1,5,4),(1,2,6,5),(2,3,7,6),(3,0,4,7)]),'CPENTA':(6,[(0,1,2),(3,4,5),(0,1,4,3),(1,2,5,4),(2,0,3,5)]),'CPYRAM':(5,[(0,1,2,3),(0,1,4),(1,2,4),(2,3,4),(3,0,4)])}
+def num(s):
+    s=s.replace('D','E').replace('d','e')
+    if 'e' not in s.lower(): s=re.sub(r'(?<=[\d.])([+-]\d+)$',r'E\1',s)
+    return float(s)
+def integer(s): return int(s or 0)
+def cards(text):
+    name=None; fields=[]; bulk=False
+    for raw in text.splitlines():
+        s=raw.split('$')[0].rstrip()
+        if not s.strip(): continue
+        if s.upper().strip().startswith('BEGIN BULK'): bulk=True; continue
+        if not bulk: continue
+        if s.upper().strip()=='ENDDATA': break
+        if ',' in s:
+            fs=[x.strip() for x in s.split(',')]; head=fs[0]; vals=fs[1:9]; vals+=['']*(8-len(vals))
+        else:
+            head=s[:8].strip(); w=16 if head.endswith('*') or head.startswith('*') else 8
+            vals=[s[i:i+w].strip() for i in range(8,72,w)]
+        if not head or head.startswith(('+','*')): fields.extend(vals)
+        else:
+            if name: yield name,fields
+            name=head.rstrip('*').upper(); fields=vals
+    if name: yield name,fields
+
+def load(path,a):
+    text=path.read_text(encoding='utf-8-sig',errors='replace'); g={}; rad={}; view={}; faces=[]; solid=[]; shell=[]; temps=defaultdict(dict); defaults={}; cav=set()
+    for k,f in cards(text):
+        if k=='GRID':
+            if integer(f[1]): raise ValueError('GRID CP must be 0')
+            g[int(f[0])]=np.array([num(x) if x else 0 for x in f[2:5]])*{'m':1,'mm':.001,'cm':.01}[a.units]
+        elif k=='RADM':
+            v=[num(x) for x in f[2:] if x]
+            if len(v)!=1: raise ValueError('Constant RADM emissivity only')
+            rad[int(f[0])]=v[0]
+        elif k=='VIEW': view[int(f[0])]=(int(f[1]),f[2] or 'BOTH')
+        elif k=='RADCAV': cav.add(int(f[0]))
+        elif k=='CHBDYG': faces.append(f)
+        elif k in FACES: solid.append((k,[int(x) for x in f[2:2+FACES[k][0]]]))
+        elif k in ('CQUAD4','CQUAD8','CTRIA3','CTRIA6'): shell.append(tuple(sorted(int(x) for x in f[2:2+(4 if 'QUAD' in k else 3)])))
+        elif k=='TEMP':
+            for i in range(1,len(f)-1,2):
+                if f[i] and f[i+1]: temps[int(f[0])][int(f[i])]=num(f[i+1])
+        elif k=='TEMPD':
+            if f[0] and f[1]: defaults[int(f[0])]=num(f[1])
+        elif k in ('CHBDYE','CHBDYP','INCLUDE','RADMTX','RADLST','RADMTS'): raise ValueError('Unsupported card: '+k)
+    if len(cav)!=1 or len(rad)!=2 or not faces: raise ValueError('Need one RADCAV, two RADM, CHBDYG')
+    m=re.search(r'TEMP(?:ERATURE)?\s*\(\s*INITIAL\s*\)\s*=\s*(\d+)',text,re.I); sid=int(m.group(1)) if m else next(iter(temps),0)
+    nodes=defaultdict(set); active=[]; notes=[]
+    for f in faces:
+        if f[2] not in ('AREA3','AREA4','AREA6','AREA8'): raise ValueError('Unsupported CHBDYG '+f[2])
+        n=3 if f[2] in ('AREA3','AREA6') else 4; ids=[int(x) for x in f[8:8+n]]; front,back=integer(f[3]),integer(f[4])
+        if front and back: raise ValueError('Two-sided active CHBDYG unsupported')
+        if not front and not back: continue
+        mid=integer(f[5] if front else f[6]); vi=front or back
+        if mid not in rad or vi not in view or view[vi][0] not in cav or view[vi][1]!='BOTH': raise ValueError('Need active RADM and VIEW BOTH')
+        nodes[mid].update(ids); active.append((ids if front else ids[::-1],mid))
+    def temperatures(mid): return np.array([temps[sid].get(n,defaults.get(sid,np.nan)) for n in nodes[mid]])
+    if a.hot_radm is None:
+        if any(not len(temperatures(k)) or not np.isfinite(temperatures(k)).all() for k in rad): raise ValueError('Specify --hot-radm ID --hot 80 --cold 20')
+        mt={k:temperatures(k).mean() for k in rad}
+        if np.ptp(list(mt.values()))<1e-8: raise ValueError('Equal temperatures: specify --hot-radm ID')
+        hot=max(mt,key=mt.get)
+    else: hot=a.hot_radm
+    if hot not in rad: raise ValueError('Invalid hot RADM')
+    cold=next(k for k in rad if k!=hot); tt=[]
+    for k,v in zip((hot,cold),(a.hot,a.cold)):
+        t=temperatures(k)
+        if v is None:
+            if not len(t) or not np.isfinite(t).all() or np.ptp(t)>1e-8: raise ValueError('Specify uniform --hot and --cold')
+            v=float(t[0])
+        tt.append(v)
+    if not tt[0]>tt[1]>-273.15: raise ValueError('Need hot > cold > absolute zero; Celsius inputs')
+    eps=np.array([rad[hot] if a.hot_eps is None else a.hot_eps,rad[cold] if a.cold_eps is None else a.cold_eps]);
+    if np.any(eps<=0) or np.any(eps>1): raise ValueError('Active emissivity must be >0 and <=1')
+    tri=[]; group=[]; keys=set(); counts=[0,0]
+    def add(ids,k):
+        for j in range(1,len(ids)-1): tri.append([g[ids[0]],g[ids[j]],g[ids[j+1]]]); group.append(k)
+    for ids,mid in active:
+        key=tuple(sorted(ids)); k=0 if mid==hot else 1
+        if key in keys: raise ValueError('Duplicate active face')
+        keys.add(key); counts[k]+=1; add(ids,k)
+    fmap={}
+    for typ,ids in solid:
+        cen=np.mean([g[i] for i in ids],axis=0)
+        for ix in FACES[typ][1]:
+            ns=[ids[i] for i in ix]; key=tuple(sorted(ns))
+            if key in fmap: fmap[key][0]+=1
+            else: fmap[key]=[1,ns,cen]
+    omitted=0
+    for key,(n,ids,cen) in fmap.items():
+        if n!=1 or key in keys: continue
+        omitted+=1
+        if a.omitted=='reflect':
+            p=np.array([g[i] for i in ids]);
+            if np.dot(np.cross(p[1]-p[0],p[2]-p[0]),p.mean(axis=0)-cen)<0: ids=ids[::-1]
+            add(ids,2)
+    missing_shell=sum(k not in keys for k in shell); nonmanifold=sum(v[0]>2 for v in fmap.values())
+    if missing_shell: notes.append(f'{missing_shell} shell faces without CHBDYG not included')
+    if nonmanifold: notes.append(f'{nonmanifold} non-manifold solid faces')
+    if omitted: notes.append(f'{omitted} omitted solid faces: {a.omitted} (reflect = diffuse perfect reflector)')
+    if any(f[2] in ('AREA6','AREA8') for f in faces): notes.append('Higher order faces linearized')
+    return np.array(tri),np.array(group),eps,tt,counts,omitted,notes,hot,cold,missing_shell+nonmanifold
+
+def bvh(t):
+    lo=t.min(1); hi=t.max(1); c=(lo+hi)/2; b=[]; l=[]; order=[]
+    def build(ix):
+        j=len(b); b.append([*lo[ix].min(0),*hi[ix].max(0)]); l.append([0,0,0,0])
+        if len(ix)<=8: l[j]=[-1,-1,len(order),len(ix)]; order.extend(ix.tolist())
+        else:
+            ax=np.argmax(np.ptp(c[ix],axis=0)); ix=ix[np.argsort(c[ix,ax])]; m=len(ix)//2; l[j]=[build(ix[:m]),build(ix[m:]),0,0]
+        return j
+    build(np.arange(len(t))); return np.array(b),np.array(l),np.array(order)
+
+@njit(cache=True)
+def hit(o,d,t,e1,e2,b,l,order,stack,tol):
+    best=1e100; winner=-1; size=1; stack[0]=0; inv=np.empty(3)
+    for k in range(3): inv[k]=1/d[k] if abs(d[k])>1e-30 else 1e30
+    while size:
+        size-=1; j=stack[size]; near=0.; far=best
+        for k in range(3):
+            x=(b[j,k]-o[k])*inv[k]; y=(b[j,k+3]-o[k])*inv[k]; near=max(near,min(x,y)); far=min(far,max(x,y))
+        if far<near: continue
+        if l[j,0]>=0:
+            stack[size]=l[j,0]; stack[size+1]=l[j,1]; size+=2; continue
+        for z in range(l[j,2],l[j,2]+l[j,3]):
+            i=order[z]; a=e1[i]; c=e2[i]; px=d[1]*c[2]-d[2]*c[1]; py=d[2]*c[0]-d[0]*c[2]; pz=d[0]*c[1]-d[1]*c[0]; det=a[0]*px+a[1]*py+a[2]*pz
+            if abs(det)<1e-30: continue
+            x=o[0]-t[i,0,0]; y=o[1]-t[i,0,1]; zz=o[2]-t[i,0,2]; u=(x*px+y*py+zz*pz)/det
+            if u<0 or u>1: continue
+            qx=y*a[2]-zz*a[1]; qy=zz*a[0]-x*a[2]; qz=x*a[1]-y*a[0]; v=(d[0]*qx+d[1]*qy+d[2]*qz)/det
+            if v<0 or u+v>1: continue
+            dist=(c[0]*qx+c[1]*qy+c[2]*qz)/det
+            if tol<dist<best: best=dist; winner=i
+    return winner,best
+@njit(cache=True)
+def direction(n):
+    a=np.array([-n[1],n[0],0.]) if abs(n[2])<.9 else np.array([0.,-n[2],n[1]])
+    a/=math.sqrt(np.dot(a,a)); b=np.cross(n,a); u=np.random.random(); phi=2*math.pi*np.random.random()
+    return math.sqrt(u)*(math.cos(phi)*a+math.sin(phi)*b)+math.sqrt(1-u)*n
+@njit(cache=True)
+def trace(t,g,n,e1,e2,b,l,order,ix,cdf,eps,s,rays,seed,tol,maxbounce):
+    np.random.seed(seed); out=np.zeros(5,np.int64); direct=0; stack=np.empty(128,np.int64)
+    for j in range(rays):
+        i=ix[np.searchsorted(cdf,np.random.random())]; u=math.sqrt(np.random.random()); v=np.random.random(); o=t[i,0]*(1-u)+t[i,1]*u*(1-v)+t[i,2]*u*v+n[i]*tol*4; d=direction(n[i])
+        for k in range(maxbounce):
+            h,dist=hit(o,d,t,e1,e2,b,l,order,stack,tol)
+            if h<0: out[2]+=1; break
+            if np.dot(d,n[h])>=0: out[3]+=1; break
+            dest=g[h]
+            if k==0 and dest==1-s: direct+=1
+            if dest<2 and np.random.random()<eps[dest]: out[dest]+=1; break
+            o=o+d*dist+n[h]*tol*4; d=direction(n[h])
+        else: out[4]+=1
+    return out,direct
+
+def calculate(path,a):
+    t,g,eps,tt,counts,omitted,notes,hot,cold,issues=load(path,a); e1=t[:,1]-t[:,0]; e2=t[:,2]-t[:,0]; n=np.cross(e1,e2); length=np.linalg.norm(n,axis=1)
+    if np.any(length<=0): raise ValueError('Degenerate triangle')
+    n=n/length[:,None]; area=length/2; areas=[float(area[g==i].sum()) for i in range(3)]; b,l,order=bvh(t); tol=max(float(np.ptp(t.reshape(-1,3),axis=0).max())*1e-10,1e-14); delta=SIGMA*((tt[0]+273.15)**4-(tt[1]+273.15)**4); results=[]
+    for s in (0,1):
+        ix=np.flatnonzero(g==s); cdf=np.cumsum(area[ix])/areas[s]; cdf[-1]=1; out,direct=trace(t,g,n,e1,e2,b,l,order,ix,cdf,eps,s,a.rays,a.seed+s,tol,a.max_bounces); p=out[1-s]/a.rays; coef=areas[s]*eps[s]*delta; results.append((coef*p,coef*math.sqrt(p*(1-p)/a.rays),out,direct/a.rays,coef*sum(out[2:])/a.rays))
+    q0,se0,o0,f0,u0=results[0]; q1,se1,o1,f1,u1=results[1]; q=(q0+q1)/2; ci=1.96*math.hypot(se0,se1)/2; bal=abs(q0-q1)/q*100 if q else float('inf'); bad=max(sum(o0[2:]),sum(o1[2:]))/a.rays*100; bound=max(u0,u1)
+    good=q>0 and bad<=.05 and bound<=q*.005 and ci<=q*.02 and bal<=max(1.,300*math.hypot(se0,se1)/max(q,1e-30)) and not issues and not (omitted and a.omitted=='ignore')
+    return dict(file=path.name,heat_W=q,hot_W=q0,cold_W=q1,mc95_W=ci,balance_pct=bal,unresolved_pct=bad,unresolved_bound_W=bound,hot_area_m2=areas[0],cold_area_m2=areas[1],reflector_area_m2=areas[2],hot_C=tt[0],cold_C=tt[1],hot_eps=eps[0],cold_eps=eps[1],hot_radm=hot,cold_radm=cold,hot_faces=counts[0],cold_faces=counts[1],direct_VF_hot_cold=f0,direct_VF_cold_hot=f1,rays=2*a.rays,omitted_faces=omitted,omitted_mode=a.omitted,quality='OK' if good else 'CHECK',hot_outcomes=str(o0.tolist()),cold_outcomes=str(o1.tolist()),notes='; '.join(notes))
+
+def main():
+    p=argparse.ArgumentParser(description=__doc__); p.add_argument('files',nargs='*',type=Path); p.add_argument('--rays',type=int,default=300000,help='per direction'); p.add_argument('--units',choices=['m','mm','cm'],default='m'); p.add_argument('--hot',type=float); p.add_argument('--cold',type=float); p.add_argument('--hot-radm',type=int); p.add_argument('--hot-eps',type=float); p.add_argument('--cold-eps',type=float); p.add_argument('--omitted',choices=['reflect','ignore'],default='reflect'); p.add_argument('--seed',type=int,default=42); p.add_argument('--max-bounces',type=int,default=1000); p.add_argument('--reference'); p.add_argument('--limit',type=float,default=10); a=p.parse_args()
+    if a.rays<100 or a.max_bounces<1: p.error('rays >=100, max-bounces >=1')
+    root=Path(__file__).resolve().parent; files=a.files or sorted(x for x in root.iterdir() if x.suffix.lower() in ('.dat','.bdf','.nas'))
+    if not files: p.error('Place DAT/BDF/NAS files next to script')
+    print('Fixed-temperature radiation | units:',a.units,'| omitted:',a.omitted,flush=True); rows=[]
+    for f in files:
+        print('\n---',f.name,'---',flush=True); start=time.perf_counter()
+        try: r=calculate(f,a)
+        except Exception as e: print('ERROR:',e,flush=True); continue
+        rows.append(r); print(f"Heat Flow: {r['heat_W']:.4f} W (MC 95% +/- {r['mc95_W']:.4f} W) [{r['quality']}]\nAreas hot/cold: {r['hot_area_m2']:.6f} / {r['cold_area_m2']:.6f} m2\nTemperatures: {r['hot_C']} / {r['cold_C']} C | emissivities: {r['hot_eps']} / {r['cold_eps']}\nRadiation faces: {r['hot_faces']} / {r['cold_faces']} | rays: {r['rays']:,}\nDirect hot->cold VF: {r['direct_VF_hot_cold']:.6f}\nIndependent Q hot/cold: {r['hot_W']:.4f} / {r['cold_W']:.4f} W | difference {r['balance_pct']:.3f}%\nUnresolved rays: {r['unresolved_pct']:.4f}% | bound {r['unresolved_bound_W']:.4f} W\n{r['notes']}\nElapsed: {time.perf_counter()-start:.1f} s",flush=True)
+    if not rows: return 1
+    ref=next((r for r in rows if r['file']==a.reference),None) if a.reference else rows[0]
+    for r in rows:
+        comparable=ref is not None and all(r[k]==ref[k] for k in ('hot_C','cold_C','hot_eps','cold_eps','omitted_mode')) and ref['heat_W']>0
+        r['difference_pct']=abs(r['heat_W']-ref['heat_W'])/ref['heat_W']*100 if comparable else ''
+        r['comparison']='CHECK'
+        if comparable and r['quality']==ref['quality']=='OK':
+            err=r['difference_pct']; margin=100*(r['mc95_W']+ref['mc95_W']+r['unresolved_bound_W']+ref['unresolved_bound_W'])/ref['heat_W']; r['comparison']='WITHIN' if err+margin<=a.limit else 'EXCEEDS' if err-margin>a.limit else 'BORDERLINE'
+        if comparable: print(f"{r['file']}: {r['difference_pct']:.3f}% vs {ref['file']} [{r['comparison']}]")
+    out=root/'radiation_results.csv'
+    with out.open('w',newline='',encoding='utf-8-sig') as f: w=csv.DictWriter(f,fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
+    print('CSV:',out)
+    esc=html.escape
+    blocks=[]
+    for r in rows:
+        fields=[('Housing radiation area',f"{r['hot_area_m2']:.6f} m²"),('Enclosure radiation area',f"{r['cold_area_m2']:.6f} m²"),('Temperatures',f"{r['hot_C']} / {r['cold_C']} °C"),('Emissivities',f"{r['hot_eps']} / {r['cold_eps']}"),('Tracked rays',f"{r['rays']:,}"),('Independent heat flow difference',f"{r['balance_pct']:.3f}%"),('Direct hot-to-cold view factor',f"{r['direct_VF_hot_cold']:.6f}"),('Monte Carlo 95% interval',f"±{r['mc95_W']:.4f} W"),('Unresolved rays',f"{r['unresolved_pct']:.4f}%"),('Radiation faces hot / cold',f"{r['hot_faces']} / {r['cold_faces']}"),('Difference vs reference',f"{r['difference_pct']:.3f}%" if r['difference_pct']!='' else 'Not comparable'),('Comparison',r['comparison'])]
+        items=''.join(f'<div><small>{esc(k)}</small><b>{esc(str(v))}</b></div>' for k,v in fields)
+        blocks.append(f"<section><h2>{esc(r['file'])}</h2><small>Net radiation heat flow — {r['quality']}</small><h3>{r['heat_W']:.3f} W</h3><article>{items}</article><p>{esc(r['notes'])}</p></section>")
+    report=root/'radiation_report.html'
+    report.write_text('<!doctype html><html lang="en"><meta charset="utf-8"><title>Radiation Pre-Check</title><style>body{font:16px Segoe UI,Arial,sans-serif;background:#f4f6f7;color:#23303a;max-width:950px;margin:32px auto;padding:0 16px}section{background:white;border:1px solid #d5dce1;border-radius:12px;padding:24px;margin:20px 0}h2{font-size:18px;overflow-wrap:anywhere}h3{font-size:48px;color:#18634b;margin:10px 0 24px}article{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:22px;border-top:1px solid #ddd;padding-top:20px}small{display:block;color:#65737e}b{display:block;margin-top:6px}p{line-height:1.6}</style><h1>Radiation Pre-Check</h1><p>Fixed-temperature, diffuse-gray, two-group enclosure model. Screening only; not a validated Nastran replacement. Omitted-face assumption: '+esc(a.omitted)+'. Reference: '+esc(ref['file'] if ref else 'not found')+'. Limit: '+str(a.limit)+'%. CHECK results must not be used as acceptance evidence.</p>'+''.join(blocks),encoding='utf-8')
+    print('HTML:',report); return 0
+if __name__=='__main__': sys.exit(main())
