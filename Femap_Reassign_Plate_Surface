@@ -1,0 +1,520 @@
+' FEMAP API - Fill enclosed planar plate gaps using existing shell edges.
+' Revision 4: follows the empty side at shared boundary vertices, instead of requiring degree 2.
+' Permits multiple CAD loops; conservatively excludes gaps touching CAD boundaries.
+' Not executed in FEMAP. Run on a saved COPY of the model.
+' Supports linear TRIA3/QUAD4, one planar target, including CAD holes.
+' Requires valid CAD curve bounding boxes. Gaps near any CAD boundary may be skipped.
+' Exterior/open gaps, non-simple face walks and gaps containing disconnected mesh islands are skipped.
+' Assumes a conforming planar mesh without crossing or overlapping edges. No FEMAP runtime test.
+' Existing elements/nodes are not deleted, moved, renumbered, or merged.
+' 솔리드생성-밑판서페이스 생성 - 해당 api실행 후 플레이스실행- 메쉬로채워나갈 서페이스 선택 - 솔리드와 일치하는 플레이트요소 성생완료
+Option Explicit
+
+Sub Main
+    Dim App As femap.model
+    Set App = GetObject(, "femap.model")
+    Dim es As femap.Set, ss As femap.Set, oldE As femap.Set, oldN As femap.Set
+    Dim newE As femap.Set, newN As femap.Set, chk As femap.Set
+    Dim el As femap.Elem, nd As femap.Node, sf As femap.Surface, pr As femap.Prop
+    Set es = App.feSet: Set ss = App.feSet
+    Set oldE = App.feSet: Set oldN = App.feSet
+    Set newE = App.feSet: Set newN = App.feSet: Set chk = App.feSet
+    Set el = App.feElem: Set nd = App.feNode: Set sf = App.feSurface: Set pr = App.feProp
+    Dim rc As Long, sid As Long, eid As Long, pid As Long, ne As Long
+    Dim i As Long, j As Long, k As Long, a As Long, b As Long, n As Long
+    Dim cap As Long, nv As Long, nf As Long, ei As Long, ix As Long, iy As Long
+    Dim nloops As Long, ncurves As Long, curves As Variant
+    Dim cv As femap.Curve, boxXYZ As Variant
+    Dim bx0() As Double, bx1() As Double, by0() As Double, by1() As Double
+    Dim nb As Long, cadSkip As Long, cadHit As Boolean
+    Dim dx0 As Double, dx1 As Double, dy0 As Double, dy1 As Double
+    Dim planeBase As Variant, norm As Variant, pos As Variant, proj As Variant
+    Dim tol As Double, area As Double, orient As Double, txt As String
+    Dim ids() As Long, px() As Double, py() As Double
+    Dim ea() As Long, eb() As Long, ec() As Long, used() As Boolean
+    Dim cx() As Double, cy() As Double, q(0 To 3) As Long
+    Dim nodeMap As Object, edgeMap As Object
+    Dim key As String, tmp As Long, deg As Long, start As Long, cur As Long
+    Dim loopV() As Long, count As Long, nxt As Long, closed As Boolean
+    Dim head() As Long, nextOut() As Long, inDeg() As Long, outDeg() As Long
+    Dim successor() As Long, predCount() As Long, seenLoop() As Long
+    Dim turnAngle As Double, bestAngle As Double, angleTol As Double
+    Dim rx As Double, ry As Double, tx As Double, ty As Double
+    Dim branchCount As Long, complexSkip As Long, simpleLoop As Boolean
+    Dim detail As String
+    Dim gapCount As Long, filled As Long, skipped As Long, outer As Long
+    Dim gapStart() As Long, gapSize() As Long, gapNodes() As Long
+    Dim gapUsed As Long, g As Long, hasIsland As Boolean
+    Dim bn() As Long, en() As Long, ebias() As Double, esize() As Double
+    Dim vn As Variant, ve As Variant, vb As Variant, vs As Variant
+    Dim created As Long, attachErr As Long, missing As Long
+    Dim sharedMiss As Long, newEdgeMap As Object, aa As Long, bb As Long
+    Dim doRun As Boolean, phase As String
+    On Error GoTo Failed
+    Set cv = App.feCurve
+    phase = "Selection"
+    rc = es.Select(FT_ELEM, True, "Select EXISTING plate skin elements only")
+    If rc <> FE_OK Or es.Count = 0 Then Exit Sub
+    rc = ss.Select(FT_SURFACE, True, "Select ONE target plate surface")
+    If rc <> FE_OK Or ss.Count <> 1 Then Exit Sub
+    ss.Reset: sid = ss.Next
+    If sf.Get(sid) <> FE_OK Then GoTo InvalidSurface
+    If sf.Planar(planeBase, norm) <> FE_OK Then GoTo InvalidSurface
+    If sf.CurveLoops(0, nloops, ncurves, curves) <> FE_OK Then GoTo InvalidSurface
+    If nloops < 1 Or ncurves < 1 Then GoTo InvalidSurface
+    txt = InputBox("Coordinate tolerance in MODEL units (not a merge tolerance)", "Gap Fill", "0.0001")
+    If txt = "" Then Exit Sub
+    If Not IsNumeric(txt) Then Exit Sub
+    tol = CDbl(txt): If tol <= 0 Then Exit Sub
+    If MsgBox("Confirm target is a planar plate, selected skin is conforming and non-overlapping, and no other shell mesh occupies the gaps." & vbCrLf & "Only enclosed gaps clear of CAD boundaries are filled. CAD openings and exterior are NOT meshed." & vbCrLf & "Proceed with read-only preflight?", vbYesNo) <> vbYes Then Exit Sub
+    ' Choose cyclic global axes for robust signed area of planar polygons.
+    ix = 1: iy = 2: orient = CDbl(norm(0))
+    If Abs(norm(1)) > Abs(orient) Then
+        ix = 2: iy = 0: orient = CDbl(norm(1))
+    End If
+    If Abs(norm(2)) > Abs(orient) Then
+        ix = 0: iy = 1: orient = CDbl(norm(2))
+    End If
+    If Abs(orient) < 0.000001 Then GoTo InvalidSurface
+    orient = Sgn(orient)
+    phase = "Read CAD boundary curve boxes"
+    ReDim bx0(1 To ncurves): ReDim bx1(1 To ncurves)
+    ReDim by0(1 To ncurves): ReDim by1(1 To ncurves)
+    For i = 0 To ncurves-1
+        If CLng(curves(i)) <> 0 Then
+            If cv.Get(Abs(CLng(curves(i)))) <> FE_OK Then GoTo InvalidCAD
+            If cv.BoundingBox(boxXYZ) <> FE_OK Then GoTo InvalidCAD
+            dx0 = (CDbl(boxXYZ(ix))-CDbl(planeBase(ix)))*orient
+            dx1 = (CDbl(boxXYZ(ix+3))-CDbl(planeBase(ix)))*orient
+            dy0 = CDbl(boxXYZ(iy))-CDbl(planeBase(iy))
+            dy1 = CDbl(boxXYZ(iy+3))-CDbl(planeBase(iy))
+            nb = nb+1
+            If dx0 <= dx1 Then
+                bx0(nb) = dx0-tol: bx1(nb) = dx1+tol
+            Else
+                bx0(nb) = dx1-tol: bx1(nb) = dx0+tol
+            End If
+            If dy0 > dy1 Then GoTo InvalidCAD
+            by0(nb) = dy0-tol: by1(nb) = dy1+tol
+        End If
+    Next i
+    If nb = 0 Then GoTo InvalidCAD
+    ne = es.Count: cap = 4 * ne
+    ReDim ids(1 To cap): ReDim px(1 To cap): ReDim py(1 To cap)
+    ReDim ea(1 To cap): ReDim eb(1 To cap): ReDim ec(1 To cap): ReDim used(1 To cap)
+    ReDim cx(1 To ne): ReDim cy(1 To ne)
+    Set nodeMap = CreateObject("Scripting.Dictionary")
+    Set edgeMap = CreateObject("Scripting.Dictionary")
+    ReDim gapStart(1 To cap)
+    ReDim gapSize(1 To cap)
+    ReDim gapNodes(1 To cap)
+    phase = "Read existing shell and build edge topology"
+    es.Reset
+    eid = es.Next
+    Do While eid > 0
+        If el.Get(eid) <> FE_OK Then GoTo InvalidMesh
+        If el.Type <> FET_L_PLATE And el.Type <> FET_L_LAMINATE_PLATE Then GoTo InvalidMesh
+        If el.topology = FTO_TRIA3 Then
+            n = 3
+        ElseIf el.topology = FTO_QUAD4 Then
+            n = 4
+        Else
+            GoTo InvalidMesh
+        End If
+        If ei = 0 Then pid = el.propID
+        ei = ei + 1
+        For i = 0 To n - 1
+            a = el.Node(i): If a <= 0 Then GoTo InvalidMesh
+            key = CStr(a)
+            If Not nodeMap.Exists(key) Then
+                If App.feCoordOnNode(a, pos) <> FE_OK Then GoTo InvalidMesh
+                If sf.ProjectOnto(pos, tol, proj) <> FE_OK Then GoTo InvalidMesh
+                If Sqr((pos(0)-proj(0))^2 + (pos(1)-proj(1))^2 + (pos(2)-proj(2))^2) > tol Then GoTo InvalidMesh
+                nv = nv + 1: nodeMap.Add key, nv
+                ids(nv) = a
+                px(nv) = (pos(ix)-planeBase(ix))*orient
+                py(nv) = pos(iy)-planeBase(iy)
+            End If
+            q(i) = CLng(nodeMap.Item(key))
+            cx(ei) = cx(ei) + px(q(i))/n: cy(ei) = cy(ei) + py(q(i))/n
+        Next i
+        area = 0
+        For i = 0 To n - 1
+            a = q(i): b = q((i+1) Mod n)
+            If a = b Then GoTo InvalidMesh
+            area = area + px(a)*py(b)-px(b)*py(a)
+        Next i
+        If Abs(area) <= tol*tol Then GoTo InvalidMesh
+        ' Normalize winding: material is on the left of each directed edge.
+        For i = 0 To n - 1
+            a = q(i): b = q((i+1) Mod n)
+            If area < 0 Then tmp = a: a = b: b = tmp
+            If a < b Then key = CStr(a) & ":" & CStr(b) Else key = CStr(b) & ":" & CStr(a)
+            If edgeMap.Exists(key) Then
+                j = CLng(edgeMap.Item(key))
+                If ec(j) <> 1 Then
+                    detail = "More than two selected shells at edge " & ids(a) & " - " & ids(b) & "; element " & eid
+                    GoTo InvalidMesh
+                End If
+                If ea(j) <> b Or eb(j) <> a Then
+                    detail = "Same-side/overlapping shell edge " & ids(a) & " - " & ids(b) & "; element " & eid
+                    GoTo InvalidMesh
+                End If
+                ec(j) = 2
+            Else
+                nf = nf + 1: edgeMap.Add key, nf
+                ea(nf) = a: eb(nf) = b: ec(nf) = 1
+            End If
+        Next i
+        eid = es.Next
+    Loop
+    ' Detect coincident distinct selected nodes; no automatic equivalence.
+    For i = 1 To nv
+        For j = i+1 To nv
+            If Abs(px(i)-px(j)) <= tol And Abs(py(i)-py(j)) <= tol Then
+                If (px(i)-px(j))^2+(py(i)-py(j))^2 <= tol^2 Then
+                    detail = "Distinct coincident/nearby node IDs: " & ids(i) & " and " & ids(j)
+                    GoTo InvalidMesh
+                End If
+            End If
+        Next j
+    Next i
+    phase = "Build free-edge adjacency"
+    ReDim head(1 To nv): ReDim nextOut(1 To nf)
+    ReDim inDeg(1 To nv): ReDim outDeg(1 To nv)
+    ReDim successor(1 To nf): ReDim predCount(1 To nf)
+    ReDim seenLoop(1 To nv)
+    For i = 1 To nf
+        If ec(i) = 1 Then
+            a = ea(i): b = eb(i)
+            nextOut(i) = head(a): head(a) = i
+            outDeg(a) = outDeg(a)+1: inDeg(b) = inDeg(b)+1
+        End If
+    Next i
+    For i = 1 To nv
+        If inDeg(i) <> outDeg(i) Then
+            detail = "Unbalanced boundary at node " & ids(i) & ": in=" & inDeg(i) & ", out=" & outDeg(i)
+            GoTo InvalidMesh
+        End If
+        If outDeg(i) > 1 Then branchCount = branchCount+1
+    Next i
+    ' Directed edges have material on their left. At the end vertex, start
+    ' from the reversed incoming ray and rotate CCW to the first outgoing
+    ' ray. This follows the SAME void on the right, even at a point contact.
+    phase = "Pair free edges by angle"
+    angleTol = 0.000000001
+    For i = 1 To nf
+        If ec(i) = 1 Then
+            a = ea(i): b = eb(i)
+            rx = px(a)-px(b): ry = py(a)-py(b)
+            j = head(b): nxt = 0: bestAngle = 7#
+            Do While j > 0
+                tx = px(eb(j))-px(b): ty = py(eb(j))-py(b)
+                turnAngle = CCWAngle(rx, ry, tx, ty)
+                If turnAngle < angleTol Or turnAngle > 6.28318530717959-angleTol Then
+                    detail = "Overlapping/backtracking free-edge rays at node " & ids(b) & ". Check for overlapping elements or T-junctions."
+                    GoTo InvalidMesh
+                End If
+                If Abs(turnAngle-bestAngle) <= angleTol Then
+                    detail = "Ambiguous free-edge directions at node " & ids(b)
+                    GoTo InvalidMesh
+                End If
+                If turnAngle < bestAngle Then
+                    bestAngle = turnAngle: nxt = j
+                End If
+                j = nextOut(j)
+            Loop
+            If nxt = 0 Then
+                detail = "Missing outgoing edge at node " & ids(b)
+                GoTo InvalidMesh
+            End If
+            successor(i) = nxt: predCount(nxt) = predCount(nxt)+1
+        End If
+    Next i
+    For i = 1 To nf
+        If ec(i) = 1 And predCount(i) <> 1 Then
+            detail = "Cannot pair free-edge sectors at node " & ids(ea(i)) & ". Incoming successors=" & predCount(i)
+            GoTo InvalidMesh
+        End If
+    Next i
+    phase = "Trace free-edge loops"
+    ReDim loopV(0 To nf)
+    For i = 1 To nf
+        If ec(i) = 1 And Not used(i) Then
+            cur = i: count = 0: closed = False: simpleLoop = True
+            Do
+                If used(cur) Then Exit Do
+                used(cur) = True: a = ea(cur)
+                If seenLoop(a) = i Then simpleLoop = False
+                seenLoop(a) = i
+                loopV(count) = a: count = count+1
+                nxt = successor(cur)
+                If nxt = i Then closed = True: Exit Do
+                If nxt <= 0 Or count >= nf Then Exit Do
+                cur = nxt
+            Loop
+            If Not closed Or count < 3 Then
+                detail = "Invalid face walk starting at node " & ids(ea(i)) & "; edges=" & count
+                GoTo InvalidMesh
+            End If
+            If Not simpleLoop Then
+                ' A walk that revisits a vertex is not a simple meshing polygon.
+                complexSkip = complexSkip+1
+            Else
+            area = 0
+            For j = 0 To count-1
+                a = loopV(j): b = loopV((j+1) Mod count)
+                area = area+px(a)*py(b)-px(b)*py(a)
+            Next j
+            If area < -tol*tol Then
+                ' Negative loop: enclosed void. Skip if it contains existing mesh islands.
+                hasIsland = False
+                For j = 1 To ne
+                    If InsideLoop(cx(j), cy(j), loopV, count, px, py) Then
+                        hasIsland = True
+                        Exit For
+                    End If
+                Next j
+                cadHit = False
+                If Not hasIsland Then
+                    ' A curve may be smaller than the gap; testing only mesh nodes
+                    ' would miss such a CAD hole. Reject any overlapping CAD box.
+                    For k = 1 To nb
+                        If LoopHitsBox(loopV, count, px, py, bx0(k), bx1(k), by0(k), by1(k)) Then
+                            cadHit = True
+                            Exit For
+                        End If
+                    Next k
+                    ' No CAD boundary intersects this connected gap. A point on
+                    ' its mesh boundary is therefore sufficient for CAD inclusion.
+                    If Not cadHit Then
+                        If App.feCoordOnNode(ids(loopV(0)), pos) <> FE_OK Then GoTo InvalidMesh
+                        If sf.InsideXYZ(pos) <> FE_OK Then cadHit = True
+                    End If
+                End If
+                If hasIsland Then
+                    skipped = skipped+1
+                ElseIf cadHit Then
+                    cadSkip = cadSkip+1
+                Else
+                    If gapUsed + count > cap Then GoTo InvalidMesh
+                    gapCount = gapCount + 1
+                    gapStart(gapCount) = gapUsed + 1
+                    gapSize(gapCount) = count
+                    For j = 0 To count-1
+                        gapUsed = gapUsed + 1
+                        gapNodes(gapUsed) = ids(loopV(count-1-j))
+                    Next j
+                End If
+            ElseIf area > tol*tol Then
+                outer = outer+1
+            Else
+                complexSkip = complexSkip+1
+            End If
+            End If ' simpleLoop
+        End If
+    Next i
+    txt = "Target surface: " & sid & vbCrLf & "Selected shells: " & ne & vbCrLf & "CAD loops: " & nloops & vbCrLf & "Fillable enclosed gaps: " & gapCount & vbCrLf & "Skipped CAD boundary/outside gaps: " & cadSkip & vbCrLf & "Skipped island gaps: " & skipped & vbCrLf & "Outer loops ignored: " & outer & vbCrLf & "Shared boundary vertices: " & branchCount & vbCrLf & "Skipped non-simple/zero-area walks: " & complexSkip
+    If gapCount = 0 Then
+        MsgBox txt & vbCrLf & "No fillable enclosed gaps. No changes made."
+        Exit Sub
+    End If
+    If MsgBox(txt & vbCrLf & "Create Quad/Tri transition mesh in these gaps?", vbYesNo) <> vbYes Then Exit Sub
+    txt = InputBox("Property ID for NEW plate elements", "Gap Fill", CStr(pid))
+    If txt = "" Then Exit Sub
+    If Not IsNumeric(txt) Then Exit Sub
+    pid = CLng(txt)
+    If pr.Get(pid) <> FE_OK Then GoTo InvalidMesh
+    If pr.Type <> FET_L_PLATE And pr.Type <> FET_L_LAMINATE_PLATE Then GoTo InvalidMesh
+    phase = "Create gap meshes"
+    rc = oldE.AddAll(FT_ELEM): rc = oldN.AddAll(FT_NODE)
+    doRun = True
+    For g = 1 To gapCount
+        count = gapSize(g)
+        ReDim bn(0 To count-1)
+        ReDim en(0 To count-1): ReDim ebias(0 To count-1): ReDim esize(0 To count-1)
+        For i = 0 To count-1
+            bn(i) = gapNodes(gapStart(g) + i)
+            en(i) = 1: ebias(i) = 1#: esize(i) = 0#
+        Next i
+        vn = bn: ve = en: vb = ebias: vs = esize
+        rc = App.feMeshTransition(True, count, vn, ve, vb, vs, pid, 1, 4#, 30, 1, 45#, True, 0, 0.001)
+        If rc <> FE_OK Then
+            MsgBox "Transition mesher failed at gap " & (filled+1) & ". Stopping. Restore saved copy if necessary."
+            Exit For
+        End If
+        filled = filled+1
+    Next g
+    rc = newE.AddAll(FT_ELEM): rc = newE.RemoveSet(oldE.ID)
+    rc = newN.AddAll(FT_NODE): rc = newN.RemoveSet(oldN.ID)
+    created = newE.Count
+    phase = "Verify new elements use original gap boundary node IDs"
+    Set newEdgeMap = CreateObject("Scripting.Dictionary")
+    newE.Reset: eid = newE.Next
+    Do While eid > 0
+        If el.Get(eid) <> FE_OK Then GoTo Failed
+        n = 0
+        If el.topology = FTO_TRIA3 Then n = 3
+        If el.topology = FTO_QUAD4 Then n = 4
+        If n > 0 Then
+            For i = 0 To n-1
+                aa = el.Node(i): bb = el.Node((i+1) Mod n)
+                key = EdgeKey(aa, bb)
+                If newEdgeMap.Exists(key) Then
+                    newEdgeMap.Item(key) = CLng(newEdgeMap.Item(key))+1
+                Else
+                    newEdgeMap.Add key, 1
+                End If
+            Next i
+        End If
+        eid = newE.Next
+    Loop
+    For g = 1 To filled
+        count = gapSize(g)
+        For i = 0 To count-1
+            aa = gapNodes(gapStart(g) + i)
+            bb = gapNodes(gapStart(g) + ((i+1) Mod count))
+            key = EdgeKey(aa, bb)
+            If Not newEdgeMap.Exists(key) Then
+                sharedMiss = sharedMiss+1
+            ElseIf CLng(newEdgeMap.Item(key)) <> 1 Then
+                sharedMiss = sharedMiss+1
+            End If
+        Next i
+    Next g
+    If sharedMiss > 0 Then
+        App.feViewRegenerate(0)
+        MsgBox "Gap interface check failed: " & sharedMiss & " boundary edges do not match exactly. No associativity changes made. Restore saved model copy."
+        Exit Sub
+    End If
+    phase = "Attach only selected and new shell elements"
+    ' Only NEW nodes are explicitly attached. Shared solid nodes are not detached.
+    If newN.Count > 0 Then
+        rc = App.feMeshAttach(FT_NODE, newN.ID, FT_SURFACE, sid, False)
+        If rc <> FE_OK Then attachErr = attachErr+1
+    End If
+    If newE.Count > 0 Then
+        rc = App.feMeshAttach(FT_ELEM, newE.ID, FT_SURFACE, sid, False)
+        If rc <> FE_OK Then attachErr = attachErr+1
+    End If
+    rc = App.feMeshAttach(FT_ELEM, es.ID, FT_SURFACE, sid, False)
+    If rc <> FE_OK Then attachErr = attachErr+1
+    ' Surface membership check. No automatic detachment of prior associations.
+    phase = "Check surface membership"
+    rc = sf.ElementsAsSet(chk.ID, True)
+    es.Reset: eid = es.Next
+    Do While eid > 0
+        If Not chk.IsAdded(eid) Then missing = missing+1
+        eid = es.Next
+    Loop
+    newE.Reset: eid = newE.Next
+    Do While eid > 0
+        If Not chk.IsAdded(eid) Then missing = missing+1
+        eid = newE.Next
+    Loop
+    App.feViewRegenerate(0)
+    MsgBox "Filled gaps: " & filled & " / " & gapCount & vbCrLf & "Skipped CAD boundary/outside gaps: " & cadSkip & vbCrLf & "New elements: " & created & vbCrLf & "Unmatched filled-gap boundary edges: " & sharedMiss & vbCrLf & "Attach API errors: " & attachErr & vbCrLf & "Elements not returned by surface query: " & missing & vbCrLf & "Check Free Edges, overlaps, normals and element quality. Exterior gaps are NOT filled."
+    Exit Sub
+InvalidCAD:
+    MsgBox "Cannot read all CAD boundary boxes. No changes made. Phase: " & phase
+    Exit Sub
+InvalidSurface:
+    MsgBox "Target is not a supported planar surface. No changes made."
+    Exit Sub
+InvalidMesh:
+    MsgBox "Preflight stopped. Phase: " & phase & vbCrLf & detail & vbCrLf & "No changes made. If no detail is shown, check shell type, property, duplicate nodes and target plane."
+    Exit Sub
+Failed:
+    If doRun Then
+        MsgBox "API/runtime error at: " & phase & vbCrLf & Err.Number & ": " & Err.Description & vbCrLf & "Model may be partially modified. Restore saved copy before retrying."
+    Else
+        MsgBox "API/runtime error at: " & phase & vbCrLf & Err.Number & ": " & Err.Description & vbCrLf & "No model changes requested."
+    End If
+End Sub
+
+Private Function InsideLoop(ByVal x As Double, ByVal y As Double, ByRef lp() As Long, ByVal n As Long, ByRef px() As Double, ByRef py() As Double) As Boolean
+    Dim i As Long, j As Long, a As Long, b As Long, inside As Boolean
+    j = n-1
+    For i = 0 To n-1
+        a = lp(i): b = lp(j)
+        If (py(a)>y) <> (py(b)>y) Then
+            If x < (px(b)-px(a))*(y-py(a))/(py(b)-py(a))+px(a) Then inside = Not inside
+        End If
+        j = i
+    Next i
+    InsideLoop = inside
+End Function
+
+Private Function EdgeKey(ByVal a As Long, ByVal b As Long) As String
+    If a < b Then
+        EdgeKey = CStr(a) & ":" & CStr(b)
+    Else
+        EdgeKey = CStr(b) & ":" & CStr(a)
+    End If
+End Function
+
+' Closed polygon versus closed rectangular CAD bounding box.
+Private Function LoopHitsBox(ByRef lp() As Long, ByVal cnt As Long, ByRef px() As Double, ByRef py() As Double, ByVal xmin As Double, ByVal xmax As Double, ByVal ymin As Double, ByVal ymax As Double) As Boolean
+    Dim i As Long, a As Long, b As Long
+    LoopHitsBox = True
+    For i = 0 To cnt-1
+        a = lp(i): b = lp((i+1) Mod cnt)
+        If SegmentHitsBox(px(a), py(a), px(b), py(b), xmin, xmax, ymin, ymax) Then Exit Function
+    Next i
+    If InsideLoop(xmin, ymin, lp, cnt, px, py) Then Exit Function
+    If InsideLoop(xmax, ymin, lp, cnt, px, py) Then Exit Function
+    If InsideLoop(xmin, ymax, lp, cnt, px, py) Then Exit Function
+    If InsideLoop(xmax, ymax, lp, cnt, px, py) Then Exit Function
+    LoopHitsBox = False
+End Function
+
+' Slab clipping, parameter interval [0,1] along a segment.
+Private Function SegmentHitsBox(ByVal x0 As Double, ByVal y0 As Double, ByVal x1 As Double, ByVal y1 As Double, ByVal xmin As Double, ByVal xmax As Double, ByVal ymin As Double, ByVal ymax As Double) As Boolean
+    Dim lo As Double, hi As Double, d As Double, t0 As Double, t1 As Double, tmp As Double
+    lo = 0#: hi = 1#
+    SegmentHitsBox = False
+    d = x1-x0
+    If d = 0# Then
+        If x0 < xmin Or x0 > xmax Then Exit Function
+    Else
+        t0 = (xmin-x0)/d: t1 = (xmax-x0)/d
+        If t0 > t1 Then tmp = t0: t0 = t1: t1 = tmp
+        If t0 > lo Then lo = t0
+        If t1 < hi Then hi = t1
+        If lo > hi Then Exit Function
+    End If
+    d = y1-y0
+    If d = 0# Then
+        If y0 < ymin Or y0 > ymax Then Exit Function
+    Else
+        t0 = (ymin-y0)/d: t1 = (ymax-y0)/d
+        If t0 > t1 Then tmp = t0: t0 = t1: t1 = tmp
+        If t0 > lo Then lo = t0
+        If t1 < hi Then hi = t1
+        If lo > hi Then Exit Function
+    End If
+    SegmentHitsBox = True
+End Function
+
+' Counter-clockwise angle from r to t, in [0, 2*pi).
+Private Function CCWAngle(ByVal rx As Double, ByVal ry As Double, ByVal tx As Double, ByVal ty As Double) As Double
+    Dim dotP As Double, crossP As Double, ang As Double, pi As Double
+    pi = 4#*Atn(1#)
+    dotP = rx*tx+ry*ty: crossP = rx*ty-ry*tx
+    If Abs(dotP) >= Abs(crossP) Then
+        If dotP = 0# Then
+            ang = 0#
+        Else
+            ang = Atn(crossP/dotP)
+            If dotP < 0# Then ang = ang+pi
+        End If
+    Else
+        If crossP > 0# Then
+            ang = pi/2#-Atn(dotP/crossP)
+        Else
+            ang = -pi/2#-Atn(dotP/crossP)
+        End If
+    End If
+    If ang < 0# Then ang = ang+2#*pi
+    CCWAngle = ang
+End Function
